@@ -1,0 +1,46 @@
+# Findings: JanusGraph on Aspen
+
+What building this backend taught about Aspen: changes made to it, limits hit, behaviour JanusGraph needs that Aspen
+does not give, and what commit sizes cost.
+
+## Aspen changes
+
+- Aspen `janusgraph` 4f2d749f: `prepareUpdates` takes `requireAtRevision` / `requireAbsent` requirement-only key checks
+  that share node updates with the batch's writes; a required-absent key also gets `WithinRange` so a concurrent split
+  cannot move its range out from under the check.
+- The threaded `TestNetwork` (`StoreThreadPool` host, `clientStatusCache = true`) needed no change: blocking callers
+  make progress without driving it.
+
+## Limits hit
+
+- Classpath (module-local overrides in `janusgraph-aspen/pom.xml`; the enforcer passes with no extra excludes):
+  - `netty4.version` 4.2.19.Final instead of the parent's 4.1.138.Final: Aspen's QUIC plugin
+    (`netty-codec-classes-quic` 4.2.19) needs Netty 4.2. The parent's `netty4-tcnative.version` 2.0.84.Final is
+    already Netty 4.2.19's.
+  - `dependencyManagement`: `scala3-library_3` 3.7.3, `scala-library` 2.13.16, `scala-collection-compat_3` 2.12.0,
+    `bcprov-jdk18on` 1.80.2. Aspen's own transitive dependencies disagree on these (`DependencyConvergence`,
+    `RequireUpperBoundDeps`); each is pinned at the highest version asked for.
+  - Protobuf needed no override: the parent's 3.25.9 is above what scalapb-runtime 0.11.17 asks for.
+- Get cost grows with node size: a get reads its key's whole tier-0 node. With Aspen's default 1 MiB node size, a
+  5,000-entry tree is one ~300 KB node and a get took ~22 ms in process (5,000 gets: 112 s); with 64 KiB nodes the tree
+  splits and a get took ~4 ms (21 s). `GraphTree` uses 64 KiB nodes.
+
+## Behaviour gaps
+
+- On an EMPTY tree, `requireAbsent` with no inserts in the batch stages nothing and is not enforced (same limitation
+  as `prepareRequireEmpty`). Not hit by JanusGraph in practice since system properties are written before user
+  transactions take locks.
+- Pre-existing Aspen bug found (not fixed): on an empty tree `deletesAtRevision` entries are silently ignored instead
+  of failing with `KeyNotAtRevision`.
+- Pin rule: puts of new keys carry only `DoesNotExist`; every commit is pinned by a writer-slot key. A `Checked` put of
+  a key the tree does not hold requires only `DoesNotExist`, which is not a pin (a later delete makes it true again, so
+  a delayed replay would put the key back). A batch is pinned only by accident of its shape (a put of a held key, a
+  delete, a split, or the first node of an empty tree), so a commit of brand-new keys into an existing node was refused
+  with `UnpinnedTransaction`. No Aspen change: each `GraphTree` keeps a pool of writer slots, keys
+  `_aspen_pin` 0x00 + instance UUID + 4-byte slot index, and every commit puts its borrowed slot's counter at the
+  slot's known revision (`AtRevision`, a pin). A slot is held by one in-flight commit at a time, so slot writes never
+  collide. A slot is created by a `MustNotExist` put alone, marked `replaySafe` (a replay finds the key and fails).
+  Its revision after a commit is `ObjectRevision(tx.id)` (stores give an inserted key the writing transaction's
+  revision, `RequirementsApplyer`); after a failure it is read again.
+
+## Commit size
