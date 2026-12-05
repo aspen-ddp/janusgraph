@@ -28,19 +28,23 @@ import org.janusgraph.diskstorage.util.StaticArrayBuffer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.NavigableMap;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentMap;
 
 /**
  * A transaction on an Aspen graph. Its writes are buffered, the last put or delete of a key winning, and sent to Aspen
- * in one transaction at {@link #commit()}; reads do not see them. Each lock it takes records the revision of its key
+ * in one transaction at {@link #commit()}. Its reads see them over the committed data (other transactions see
+ * committed data only). Each lock it takes records the revision of its key
  * as read, or that the key was absent, and the commit requires the key to be so still.
  * <p>
  * Without transactions ({@code storage.transactions=false}) each put and delete is committed at once, on its own.
@@ -51,8 +55,8 @@ public class AspenTx extends AbstractStoreTransaction {
 
     private final AspenStoreManager manager;
     private final ConcurrentMap<StaticBuffer, AspenTx> lockHolders;
-    // Tree key to value; null for a delete
-    private final Map<StaticBuffer, StaticBuffer> buffer = new LinkedHashMap<>();
+    // Tree key to value, null for a delete; in tree order, so a store's range is a sub-map
+    private final NavigableMap<StaticBuffer, StaticBuffer> buffer = new TreeMap<>();
     // Tree key to the revision it had when locked; empty if it was absent
     private final Map<StaticBuffer, Optional<UUID>> locks = new LinkedHashMap<>();
 
@@ -76,6 +80,24 @@ public class AspenTx extends AbstractStoreTransaction {
         } else {
             send(Collections.singletonMap(treeKey, null), Collections.emptyMap());
         }
+    }
+
+    /**
+     * This transaction's buffered write of the tree key: an entry whose value is the put value, or null for a
+     * delete; null if the key has no buffered write.
+     */
+    synchronized Map.Entry<StaticBuffer, StaticBuffer> bufferedWrite(StaticBuffer treeKey) {
+        return buffer.containsKey(treeKey)
+            ? new AbstractMap.SimpleImmutableEntry<>(treeKey, buffer.get(treeKey)) : null;
+    }
+
+    /**
+     * A copy of this transaction's buffered writes of the tree keys {@code start <= key < end}, in tree order; null
+     * values are deletes.
+     */
+    synchronized NavigableMap<StaticBuffer, StaticBuffer> bufferedWrites(StaticBuffer start, StaticBuffer end) {
+        if (start.compareTo(end) >= 0) return Collections.emptyNavigableMap();
+        return new TreeMap<>(buffer.subMap(start, true, end, false));
     }
 
     /**

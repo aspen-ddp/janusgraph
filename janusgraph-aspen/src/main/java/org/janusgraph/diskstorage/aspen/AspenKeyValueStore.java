@@ -86,11 +86,14 @@ public class AspenKeyValueStore implements OrderedKeyValueStore {
         manager.removeDatabase(this);
     }
 
-    /** The committed value of the key: a transaction does not see its own buffered writes */
+    /** The key's value as the transaction sees it: its own buffered write if it has one, else the committed value */
     @Override
     public StaticBuffer get(StaticBuffer key, StoreTransaction txh) throws BackendException {
         log.trace("db={}, op=get, tx={}", name, txh);
-        final Optional<ReadResult> read = manager.getTree().get(treeKeyBytes(key));
+        final byte[] treeKey = treeKeyBytes(key);
+        final Map.Entry<StaticBuffer, StaticBuffer> own = tx(txh).bufferedWrite(StaticArrayBuffer.of(treeKey));
+        if (own != null) return own.getValue();
+        final Optional<ReadResult> read = manager.getTree().get(treeKey);
         return read.map(r -> (StaticBuffer) StaticArrayBuffer.of(r.value())).orElse(null);
     }
 
@@ -121,18 +124,28 @@ public class AspenKeyValueStore implements OrderedKeyValueStore {
         tx(txh).lock(this, key, expectedValue);
     }
 
-    /** The committed entries of the range, as {@link #get} sees them, read lazily in pages */
+    /**
+     * The entries of the range as the transaction sees them: the committed entries, read lazily in pages, merged in
+     * key order with the transaction's buffered writes of the range (a put adds or replaces an entry, a delete hides
+     * one). The query's key filter and limit apply to the merged entries.
+     */
     @Override
     public RecordIterator<KeyValueEntry> getSlice(KVQuery query, StoreTransaction txh) throws BackendException {
         log.trace("beginning db={}, op=getSlice, tx={}", name, txh);
         final KeySelector selector = query.getKeySelector();
         final int pageSize = query.hasLimit()
             ? Math.min(manager.getScanPageSize(), query.getLimit()) : manager.getScanPageSize();
-        final Iterator<Entry> entries =
-            manager.getTree().scan(treeKeyBytes(query.getStart()), treeKeyBytes(query.getEnd()), pageSize);
+        final byte[] start = treeKeyBytes(query.getStart());
+        final byte[] end = treeKeyBytes(query.getEnd());
+        final Iterator<Map.Entry<StaticBuffer, StaticBuffer>> own =
+            tx(txh).bufferedWrites(StaticArrayBuffer.of(start), StaticArrayBuffer.of(end)).entrySet().iterator();
+        final Iterator<Entry> committed = manager.getTree().scan(start, end, pageSize);
 
         return new RecordIterator<KeyValueEntry>() {
             private KeyValueEntry current;
+            private Map.Entry<StaticBuffer, StaticBuffer> nextOwn;
+            private StaticBuffer nextCommittedKey;
+            private Entry nextCommitted;
 
             @Override
             public boolean hasNext() {
@@ -153,11 +166,33 @@ public class AspenKeyValueStore implements OrderedKeyValueStore {
             }
 
             private KeyValueEntry getNextEntry() {
-                while (!selector.reachedLimit() && entries.hasNext()) {
-                    final Entry entry = entries.next();
-                    final StaticBuffer key = new StaticArrayBuffer(entry.key(), prefix.length, entry.key().length);
+                while (!selector.reachedLimit()) {
+                    if (nextOwn == null && own.hasNext()) nextOwn = own.next();
+                    if (nextCommitted == null && committed.hasNext()) {
+                        nextCommitted = committed.next();
+                        nextCommittedKey = StaticArrayBuffer.of(nextCommitted.key());
+                    }
+                    final StaticBuffer treeKey;
+                    final StaticBuffer value;
+                    if (nextOwn == null && nextCommitted == null) {
+                        return null;
+                    }
+                    final int order = nextOwn == null ? 1
+                        : nextCommitted == null ? -1 : nextOwn.getKey().compareTo(nextCommittedKey);
+                    if (order <= 0) {
+                        treeKey = nextOwn.getKey();
+                        value = nextOwn.getValue();
+                        nextOwn = null;
+                        if (order == 0) nextCommitted = null;
+                    } else {
+                        treeKey = nextCommittedKey;
+                        value = StaticArrayBuffer.of(nextCommitted.value());
+                        nextCommitted = null;
+                    }
+                    if (value == null) continue; // a buffered delete
+                    final StaticBuffer key = treeKey.subrange(prefix.length, treeKey.length() - prefix.length);
                     if (selector.include(key)) {
-                        return new KeyValueEntry(key, StaticArrayBuffer.of(entry.value()));
+                        return new KeyValueEntry(key, value);
                     }
                 }
                 return null;

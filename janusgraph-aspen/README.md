@@ -34,6 +34,13 @@ mvn -pl janusgraph-aspen test
 Tests run against one in-process Aspen per JVM (`InProcessAspenProvider`, test code only): a `TestNetwork` whose host
 runs its stores on its own threads. Main code does not depend on Aspen's test jar.
 
+## Configuration
+
+Options live under `storage.aspen` (`AspenStoreManager`): `graph-name`, `client-provider` (required), `scan-page-size`,
+`commit-attempts`, `operation-timeout`; select the backend with `storage.backend=aspen`. They are not in the generated
+`docs/configs/janusgraph-cfg.md`: the janusgraph-doc build that generates it does not have this module on its
+classpath.
+
 ## Classpath
 
 Aspen needs newer versions of some libraries than the parent POM pins; this module overrides them for itself only

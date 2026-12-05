@@ -18,35 +18,11 @@ import org.janusgraph.AspenStorageSetup;
 import org.janusgraph.diskstorage.BackendException;
 import org.janusgraph.diskstorage.KeyValueStoreTest;
 import org.janusgraph.diskstorage.keycolumnvalue.keyvalue.OrderedKeyValueStoreManager;
-import org.junit.jupiter.api.Disabled;
-import org.junit.jupiter.api.Test;
 
 public class AspenKeyValueTest extends KeyValueStoreTest {
-
-    private static final String READS_SEE_COMMITTED_ONLY = "Reads its own uncommitted writes. Design doc, " +
-        "Transactions: \"Reads (`get`, `getSlice`) go straight to the tree and see committed data only; they do not " +
-        "see the transaction's own buffered writes.\" (FINDINGS.md, Behaviour gaps)";
 
     @Override
     public OrderedKeyValueStoreManager openStorageManager() throws BackendException {
         return new AspenStoreManager(AspenStorageSetup.getAspenConfiguration("kv-test"));
-    }
-
-    @Test
-    @Override
-    @Disabled(READS_SEE_COMMITTED_ONLY)
-    public void storeAndRetrieve() {
-    }
-
-    @Test
-    @Override
-    @Disabled(READS_SEE_COMMITTED_ONLY)
-    public void deletionTest1() {
-    }
-
-    @Test
-    @Override
-    @Disabled(READS_SEE_COMMITTED_ONLY)
-    public void scanTest() {
     }
 }

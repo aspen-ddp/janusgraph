@@ -72,11 +72,16 @@ does not give, and what commit sizes cost.
   collide. A slot is created by a `MustNotExist` put alone, marked `replaySafe` (a replay finds the key and fails).
   Its revision after a commit is `ObjectRevision(tx.id)` (stores give an inserted key the writing transaction's
   revision, `RequirementsApplyer`); after a failure it is read again.
-- Reads see committed data only (design doc, Transactions): a transaction's `get` and `getSlice` do not see its own
-  buffered writes, which reach Aspen only at commit. `KeyValueStoreTest` expects a transaction to read its own writes
-  in `storeAndRetrieve`, `deletionTest1` and `scanTest`, which `AspenKeyValueTest` disables for that reason. A
-  backend choice, not an Aspen limit: reads could overlay the buffer if graph-level suites need it.
 - Cell TTL is not supported (`cellTTL` false): `insert` ignores `ttl`. Aspen has no expiry of its own.
+
+## Design adjustments
+
+- Reads overlay the transaction's own writes. The design had reads see committed data only, with an overlay as the
+  fallback "if a suite proves this wrong"; `KeyValueStoreTest` (`storeAndRetrieve`, `deletionTest1`, `scanTest`)
+  reads back writes within one transaction, so `get`/`containsKey` return the transaction's buffered put (or absent
+  for a buffered delete) before reading the tree, and `getSlice` merges the buffered writes of its range into the
+  tree scan in key order, applying the key filter and limit after the merge. Other transactions still see committed
+  data only. Not an Aspen matter: writes still reach Aspen only at commit.
 
 ## Commit size
 

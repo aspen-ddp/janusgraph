@@ -36,12 +36,14 @@ import java.util.UUID;
 
 import static org.janusgraph.graphdb.configuration.GraphDatabaseConfiguration.STORAGE_TRANSACTIONAL;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Behaviour of the Aspen backend that {@code KeyValueStoreTest} does not pin down: store prefixes, transaction
- * buffering, the JVM-local lock table and configuration.
+ * buffering and what reads see of it, the JVM-local lock table and configuration.
  */
 public class AspenBackendBehaviourTest {
 
@@ -126,17 +128,78 @@ public class AspenBackendBehaviourTest {
     }
 
     @Test
-    public void readsSeeCommittedOnly() throws BackendException {
+    public void readsSeeOwnWritesAndOthersCommittedOnly() throws BackendException {
         AspenStoreManager manager = open();
         AspenKeyValueStore store = manager.openDatabase("s");
+        StoreTransaction setup = begin(manager);
+        store.insert(J, ONE, setup, null);
+        setup.commit();
+
         StoreTransaction tx1 = begin(manager);
         StoreTransaction tx2 = begin(manager);
         store.insert(K, ONE, tx1, null);
-        assertNull(store.get(K, tx1));
+        store.delete(J, tx1);
+        assertEquals(ONE, store.get(K, tx1));
+        assertTrue(store.containsKey(K, tx1));
+        assertNull(store.get(J, tx1));
+        assertFalse(store.containsKey(J, tx1));
         assertNull(store.get(K, tx2));
+        assertEquals(ONE, store.get(J, tx2));
         tx1.commit();
         assertEquals(ONE, store.get(K, tx2));
+        assertNull(store.get(J, tx2));
         tx2.commit();
+    }
+
+    @Test
+    public void sliceMergesOwnWrites() throws BackendException {
+        AspenStoreManager manager = open();
+        AspenKeyValueStore store = manager.openDatabase("s");
+        AspenKeyValueStore other = manager.openDatabase("t");
+        StoreTransaction setup = begin(manager);
+        store.insert(buf(1), ONE, setup, null);
+        store.insert(buf(3), ONE, setup, null);
+        store.insert(buf(5), ONE, setup, null);
+        store.insert(buf(7), ONE, setup, null);
+        setup.commit();
+
+        StoreTransaction tx = begin(manager);
+        store.insert(buf(0), TWO, tx, null);  // before the range
+        store.insert(buf(2), TWO, tx, null);  // added inside the range
+        store.insert(buf(5), TWO, tx, null);  // replaces a committed entry
+        store.delete(buf(3), tx);              // hides a committed entry
+        store.insert(buf(6), TWO, tx, null);
+        store.insert(buf(9), TWO, tx, null);  // past the range
+        other.insert(buf(4), TWO, tx, null);  // another store
+
+        assertEquals(List.of(buf(1), buf(2), buf(5), buf(6), buf(7)), keys(store, tx, buf(1), buf(8), -1));
+        assertEquals(TWO, slice(store, tx, buf(5), buf(6), -1).get(0).getValue());
+        // The limit applies to the merged entries: the hidden 3 does not count, the added 2 does
+        assertEquals(List.of(buf(1), buf(2), buf(5)), keys(store, tx, buf(1), buf(8), 3));
+
+        StoreTransaction reader = begin(manager);
+        assertEquals(List.of(buf(1), buf(3), buf(5), buf(7)), keys(store, reader, buf(1), buf(8), -1));
+        reader.commit();
+        tx.rollback();
+    }
+
+    private static List<KeyValueEntry> slice(AspenKeyValueStore store, StoreTransaction tx, StaticBuffer start,
+                                             StaticBuffer end, int limit) throws BackendException {
+        KVQuery query = limit > 0 ? new KVQuery(start, end, limit) : new KVQuery(start, end);
+        List<KeyValueEntry> entries = new ArrayList<>();
+        try (RecordIterator<KeyValueEntry> it = store.getSlice(query, tx)) {
+            it.forEachRemaining(entries::add);
+        } catch (java.io.IOException e) {
+            throw new AssertionError(e);
+        }
+        return entries;
+    }
+
+    private static List<StaticBuffer> keys(AspenKeyValueStore store, StoreTransaction tx, StaticBuffer start,
+                                           StaticBuffer end, int limit) throws BackendException {
+        List<StaticBuffer> keys = new ArrayList<>();
+        for (KeyValueEntry entry : slice(store, tx, start, end, limit)) keys.add(entry.getKey());
+        return keys;
     }
 
     @Test
