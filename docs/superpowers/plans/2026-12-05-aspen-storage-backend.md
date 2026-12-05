@@ -206,7 +206,13 @@ JVM-local table plus Aspen per-key requirements in that batch. One Aspen change 
   (registered but no root ⇒ run B). Keep one `KVObjectRootManager`; `getTree()` per call. Await every Future with
   the configured timeout; timeout ⇒ `TemporaryBackendException`, other failures ⇒ `PermanentBackendException`.
   `commit` builds one transaction with `prepareUpdates(inserts = puts as TKVLInsert)` and commits it; if the
-  transaction stages nothing it is not committed.
+  batch is empty it is not committed. **Pinning (controller ruling):** every commit adds its writer-slot put to the
+  same batch — key `_aspen_pin` + `0x00` + 16-byte manager UUID (one random UUID per `GraphTree` instance) + 4-byte
+  big-endian slot index, value an 8-byte commit counter, `TKVLInsert(requiredRevision = Some(slotRevision))`. Slots
+  come from a per-`GraphTree` pool (borrowed for the duration of one commit, returned after). A new slot is created by
+  a `MustNotExist` put in its own transaction marked `replaySafe("creates an unused writer pin slot")`. After a slot
+  commit its revision is `ObjectRevision(tx.id)`; after `KeyNotAtRevision` or an unknown outcome, re-read it. Java
+  sees revisions as `java.util.UUID` (`ReadResult.revision: UUID`, `LockCheck.revision: Optional[UUID]`).
 
 - [ ] **Step 7: Run** `mvn -pl janusgraph-aspen test -Dtest=GraphTreeTest` — expected: PASS.
 
@@ -258,7 +264,8 @@ JVM-local table plus Aspen per-key requirements in that batch. One Aspen change 
   Commit maps each lock by what the batch does to its key (spec "Locking"): put+present ⇒
   `TKVLInsert(requiredRevision = Some(rev))`; put+absent ⇒ `TKVLInsert(requireDoesNotExist = true)`;
   delete+present ⇒ `deletesAtRevision`; delete+absent ⇒ `requireAbsent` (and no delete); unwritten ⇒
-  `requireAtRevision` / `requireAbsent`. Marks `replaySafe` when `puts` is empty. Errors: a lock-derived failure at
+  `requireAtRevision` / `requireAbsent`. Every commit is pinned by its writer slot (Task 2); no `replaySafe` on graph
+  commits. Errors: a lock-derived failure at
   prepare (`KeyNotAtRevision`, `KeyNotAbsent`, `KeyAlreadyExists`) ⇒ `PermanentLockingException`;
   `TransactionAborted` ⇒ re-read every lock key; any not as recorded ⇒ `PermanentLockingException`, else retry with a
   fresh transaction, up to `maxAttempts`, then `TemporaryBackendException`; `TransactionOutcomeUnknown` ⇒

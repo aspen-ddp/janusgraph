@@ -137,6 +137,7 @@
         <module>janusgraph-test</module>
         <module>janusgraph-inmemory</module>
         <module>janusgraph-berkeleyje</module>
+        <module>janusgraph-aspen</module>
         <module>cassandra-hadoop-util</module>
         <module>scylla-hadoop-util</module>
         <module>janusgraph-cql</module>
