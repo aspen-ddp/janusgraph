@@ -26,6 +26,7 @@ import java.util.Set;
  * It is subject to backwards-incompatible change.
  */
 public enum StandardStoreManager {
+    ASPEN("org.janusgraph.diskstorage.aspen.AspenStoreManager", "aspen"),
     BDB_JE("org.janusgraph.diskstorage.berkeleyje.BerkeleyJEStoreManager", "berkeleyje"),
     CQL("org.janusgraph.diskstorage.cql.CQLStoreManager", "cql"),
     HBASE("org.janusgraph.diskstorage.hbase.HBaseStoreManager", "hbase"),
