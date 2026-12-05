@@ -16,6 +16,7 @@ package org.janusgraph.diskstorage.aspen.bridge;
 
 import org.janusgraph.diskstorage.BackendException;
 import org.janusgraph.diskstorage.PermanentBackendException;
+import org.janusgraph.diskstorage.TemporaryBackendException;
 import org.janusgraph.diskstorage.aspen.InProcessAspenProvider;
 import org.janusgraph.diskstorage.locking.PermanentLockingException;
 import org.junit.jupiter.api.Test;
@@ -33,13 +34,18 @@ import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.function.BiFunction;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -433,5 +439,175 @@ public class GraphTreeCommitTest {
         } finally {
             Thread.interrupted();
         }
+    }
+
+    /** A future that never completes, for an attempt to wait on in place of its own */
+    private static scala.concurrent.Future<?> never() {
+        return scala.concurrent.Promise$.MODULE$.apply().future();
+    }
+
+    /** The test hook which has the given stage of each commit attempt wait on a future that never completes */
+    private static BiFunction<String, scala.concurrent.Future<?>, scala.concurrent.Future<?>> stall(String stage,
+                                                                                               boolean interrupt) {
+        return (s, f) -> {
+            if (!s.equals(stage)) return f;
+            if (interrupt) Thread.currentThread().interrupt();
+            return never();
+        };
+    }
+
+    private static final Duration SHORT_TIMEOUT = Duration.ofSeconds(3);
+
+    /**
+     * Once the transaction is sent, a wait for its outcome that times out leaves the outcome unknown (Aspen may still
+     * commit it): the same permanent failure as Aspen's TransactionOutcomeUnknown, never a retryable one. The writer
+     * slot is read again before the next commit.
+     */
+    @Test
+    public void commitTimeoutOnceSentIsAnUnknownOutcome() throws BackendException {
+        GraphTree tree = GraphTree.open(provider, "t-" + UUID.randomUUID(), SHORT_TIMEOUT);
+        tree.commit(puts(entry("seed", "s")), MAX_ATTEMPTS);
+        tree.setAwaitHook(stall("commit", false));
+        PermanentBackendException e = assertThrows(PermanentBackendException.class,
+            () -> tree.commit(puts(entry("a", "1")), MAX_ATTEMPTS));
+        assertTrue(e.getMessage().contains("outcome of the commit is unknown"), e::toString);
+        assertInstanceOf(TimeoutException.class, e.getCause());
+
+        tree.setAwaitHook((s, f) -> f);
+        tree.commit(puts(entry("b", "2")), MAX_ATTEMPTS);
+        assertArrayEquals(bytes("2"), tree.get(bytes("b")).get().value());
+    }
+
+    /** As a timeout: an interrupt while waiting for a sent transaction's outcome leaves it unknown */
+    @Test
+    public void commitInterruptOnceSentIsAnUnknownOutcomeAndKeepsTheFlag() throws BackendException {
+        GraphTree tree = freshTree();
+        tree.commit(puts(entry("seed", "s")), MAX_ATTEMPTS);
+        tree.setAwaitHook(stall("commit", true));
+        try {
+            PermanentBackendException e = assertThrows(PermanentBackendException.class,
+                () -> tree.commit(puts(entry("a", "1")), MAX_ATTEMPTS));
+            assertTrue(e.getMessage().contains("outcome of the commit is unknown"), e::toString);
+            assertInstanceOf(InterruptedException.class, e.getCause());
+            assertTrue(Thread.currentThread().isInterrupted(), "the interrupt flag is restored");
+        } finally {
+            Thread.interrupted();
+        }
+        tree.setAwaitHook((s, f) -> f);
+        tree.commit(puts(entry("b", "2")), MAX_ATTEMPTS);
+        assertArrayEquals(bytes("2"), tree.get(bytes("b")).get().value());
+    }
+
+    /** A prepare that times out is never sent: the failure is temporary and nothing is written */
+    @Test
+    public void prepareTimeoutIsTemporaryAndWritesNothing() throws BackendException {
+        GraphTree tree = GraphTree.open(provider, "t-" + UUID.randomUUID(), SHORT_TIMEOUT);
+        tree.commit(puts(entry("seed", "s")), MAX_ATTEMPTS);
+        tree.setAwaitHook(stall("prepare", false));
+        TemporaryBackendException e = assertThrows(TemporaryBackendException.class,
+            () -> tree.commit(puts(entry("a", "1")), MAX_ATTEMPTS));
+        assertTrue(e.getMessage().contains("timed out"), e::toString);
+
+        tree.setAwaitHook((s, f) -> f);
+        tree.commit(puts(entry("b", "2")), MAX_ATTEMPTS);
+        assertFalse(tree.get(bytes("a")).isPresent(), "the timed-out transaction was never sent");
+        assertArrayEquals(bytes("2"), tree.get(bytes("b")).get().value());
+    }
+
+    /** An interrupt before the transaction is sent is a plain interrupted failure, not an unknown outcome */
+    @Test
+    public void prepareInterruptIsPermanentButNotUnknown() throws BackendException {
+        GraphTree tree = freshTree();
+        tree.commit(puts(entry("seed", "s")), MAX_ATTEMPTS);
+        tree.setAwaitHook(stall("prepare", true));
+        try {
+            PermanentBackendException e = assertThrows(PermanentBackendException.class,
+                () -> tree.commit(puts(entry("a", "1")), MAX_ATTEMPTS));
+            assertTrue(e.getMessage().contains("interrupted"), e::toString);
+            assertFalse(e.getMessage().contains("unknown"), e::toString);
+            assertTrue(Thread.currentThread().isInterrupted(), "the interrupt flag is restored");
+        } finally {
+            Thread.interrupted();
+        }
+        tree.setAwaitHook((s, f) -> f);
+        assertFalse(tree.get(bytes("a")).isPresent());
+    }
+
+    /**
+     * Writers each on a GraphTree instance of their own (no shared JVM lock table between them, as across processes)
+     * all lock one key at one revision and put it, released together: exactly one commits, every other fails on its
+     * lock, and the key holds the winner's value.
+     */
+    @Test
+    public void lockRaceAcrossInstancesHasExactlyOneWinner() throws Exception {
+        String name = "t-" + UUID.randomUUID();
+        int writers = 8;
+        GraphTree setup = open(name);
+        setup.commit(puts(entry("k", "initial")), MAX_ATTEMPTS);
+        UUID r = revisionOf(setup, "k");
+        List<GraphTree> trees = new ArrayList<>();
+        for (int i = 0; i < writers; i++) {
+            trees.add(open(name));
+        }
+        // Enough attempts that no writer runs out while all of them keep aborting each other
+        int raceMaxAttempts = 100;
+        CountDownLatch start = new CountDownLatch(1);
+        ExecutorService pool = Executors.newFixedThreadPool(writers);
+        List<Future<String>> outcomes = new ArrayList<>();
+        try {
+            for (int i = 0; i < writers; i++) {
+                GraphTree tree = trees.get(i);
+                String value = "writer-" + i;
+                outcomes.add(pool.submit(() -> {
+                    start.await();
+                    try {
+                        tree.commit(batch(List.of(entry("k", value)), List.of(), List.of(lock("k", r))),
+                            raceMaxAttempts);
+                        return value;
+                    } catch (PermanentLockingException e) {
+                        return null;
+                    }
+                }));
+            }
+            start.countDown();
+            List<String> winners = new ArrayList<>();
+            for (Future<String> outcome : outcomes) {
+                String won = outcome.get(); // any failure other than a lock failure fails the test
+                if (won != null) winners.add(won);
+            }
+            assertEquals(1, winners.size(), "winners: " + winners);
+            assertArrayEquals(bytes(winners.get(0)), setup.get(bytes("k")).get().value());
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    /**
+     * A commit whose every attempt loses to a competing write runs out of attempts and fails with a temporary
+     * failure. With one attempt, a write of the same (unlocked) key by another instance between the attempt's prepare
+     * and its commit aborts it deterministically.
+     */
+    @Test
+    public void exhaustedAttemptsFailTemporarily() throws BackendException {
+        String name = "t-" + UUID.randomUUID();
+        GraphTree tree = open(name);
+        GraphTree competitor = open(name);
+        tree.commit(puts(entry("hot", "0")), MAX_ATTEMPTS);
+        competitor.commit(puts(entry("other", "0")), MAX_ATTEMPTS);
+        tree.setAwaitHook((stage, f) -> {
+            if (stage.equals("prepare")) {
+                try {
+                    scala.concurrent.Await.result(f, scala.concurrent.duration.Duration.create(60, TimeUnit.SECONDS));
+                    competitor.commit(puts(entry("hot", "competitor")), MAX_ATTEMPTS);
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            }
+            return f;
+        });
+        TemporaryBackendException e = assertThrows(TemporaryBackendException.class,
+            () -> tree.commit(puts(entry("hot", "mine")), 1));
+        assertTrue(e.getMessage().contains("not done after 1 attempts"), e::toString);
+        assertArrayEquals(bytes("competitor"), tree.get(bytes("hot")).get().value());
     }
 }

@@ -133,13 +133,15 @@ revision the slot had after its last commit. Slots come from a per-`GraphTree` p
 slot writes never collide (KV requirements are per key). A slot is created lazily by a `MustNotExist` put in its own
 `replaySafe` transaction (a replay fails `DoesNotExist` or recreates an unused slot). After `KeyNotAtRevision` or an
 unknown outcome the slot's revision is re-read. Slot keys are never visible to JanusGraph (no store name starts with
-`_aspen_pin`). No `replaySafe` is used for graph commits.
+`_aspen_pin`; `AspenKeyValueStore` refuses such names). No `replaySafe` is used for graph commits.
 
 ### Store features
 
 Mirror BerkeleyJE's: `orderedScan`, `keyOrdered`, `transactional`, `locking`, `keyConsistent` true;
 `supportsInterruption`, `cellTTL` false; `optimisticLocking` true (amended in Task 7: Aspen commits are first-committer-wins, which is what JanusGraphTest expects of an optimistic store); `distributed` false for now. *(My call; adjust if a suite
-requires otherwise.)*
+requires otherwise.)* Amended at the final review: with `distributed` false JanusGraph's ID block claims skip their
+wait, so only one JanusGraph instance per Aspen graph name is supported for writing, even in one JVM
+(FINDINGS.md "Behaviour gaps").
 
 ### Scala facade (`org.janusgraph.diskstorage.aspen.scala` or similar)
 
@@ -151,8 +153,9 @@ A small, blocking API the Java classes call, e.g.:
   (`foreachFrom` with `stopWhen`) so a large scan does not load the whole range at once
 - `commit(puts, deletes, locks)` with the retry policy above, mapping Aspen errors to JanusGraph exceptions:
   `TransactionAborted` from a lock requirement → `PermanentLockingException`; `TransactionOutcomeUnknown` →
-  `PermanentBackendException` with a clear message *(my call; not expected in-process)*; other failures →
-  `PermanentBackendException`.
+  `PermanentBackendException` with a clear message *(my call; not expected in-process)*, as is a timeout or interrupt
+  while awaiting a commit already sent (amended at the final review; a timeout while still preparing stays
+  `TemporaryBackendException`); other failures → `PermanentBackendException`.
 
 Futures are awaited inside the facade; Java code never sees a Scala type beyond simple value holders.
 

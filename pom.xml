@@ -137,7 +137,6 @@
         <module>janusgraph-test</module>
         <module>janusgraph-inmemory</module>
         <module>janusgraph-berkeleyje</module>
-        <module>janusgraph-aspen</module>
         <module>cassandra-hadoop-util</module>
         <module>scylla-hadoop-util</module>
         <module>janusgraph-cql</module>
@@ -1650,6 +1649,14 @@
     </dependencies>
 
     <profiles>
+        <profile>
+            <!-- The Aspen storage backend needs io.github.aspen-ddp:aspen_3:0.1-SNAPSHOT in the local Maven repository,
+                 which is published nowhere (see janusgraph-aspen/README.md), so it is built only on request: -Paspen -->
+            <id>aspen</id>
+            <modules>
+                <module>janusgraph-aspen</module>
+            </modules>
+        </profile>
         <profile>
             <!-- Java 17 and newer enforce strong encapsulation of the JDK internals. Some of the libraries used by the
                  tests (most notably Kryo/Gryo, Hadoop and Netty) still rely on deep reflection, so open the same set of

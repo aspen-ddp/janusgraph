@@ -23,8 +23,8 @@ import org.junit.runners.model.RunnerBuilder;
 import java.lang.reflect.Field;
 
 /**
- * Custom TinkerPop {@link ProcessComputerSuite} that excludes {@link TraversalInterruptionComputerTest} for compatibility with
- * AspenDB JE, which does not support thread interrupts.
+ * Custom TinkerPop {@link ProcessComputerSuite} without {@link TraversalInterruptionComputerTest}:
+ * excluded to mirror BerkeleyJE's exclusions; Aspen's behaviour on it is untested.
  */
 public class AspenProcessComputerSuite extends ProcessComputerSuite {
 

@@ -121,10 +121,10 @@ object GraphTree:
       ensureTree(host, 1)
       new GraphTree(client, new KVObjectRootManager(client, TreeKey, host), limit)
 
-  /** Waits before attempt `n + 1` of a commit or open step aborted by a competing write: a random time up to
-    * 4 * 2^n ms, at most 1 s. Writers that collided and retried at once would mostly collide again (in Aspen a
-    * collision can abort every transaction involved), so with many writers on one key they could use up their
-    * attempts.
+  /** Waits before attempt `n + 1` of a commit or open step aborted by a competing write: a random time of 1 to
+    * 4 * 2^n ms, at most 1,024 ms (from n = 8 on). Writers that collided and retried at once would mostly collide
+    * again (in Aspen a collision can abort every transaction involved), so with many writers on one key they could
+    * use up their attempts.
     */
   private def backOff(n: Int): Unit =
     Thread.sleep(ThreadLocalRandom.current().nextLong(4L << math.min(n, 8)) + 1)
@@ -158,6 +158,15 @@ final class GraphTree private (client: AspenClient, root: KVObjectRootManager, t
   private given ExecutionContext = client.clientContext
 
   private def await[T](f: Future[T]): T = Await.result(f, timeout)
+
+  /** Test hook: given each commit attempt's prepare future (stage "prepare") and then its commit future (stage
+    * "commit"), returns the future the attempt awaits in its place. The identity unless a test sets it.
+    */
+  @volatile private var awaitHook: java.util.function.BiFunction[String, Future[?], Future[?]] = (_, f) => f
+
+  /** Sets the test hook of each commit attempt's awaits (see `awaitHook`); for tests only */
+  private[bridge] def setAwaitHook(hook: java.util.function.BiFunction[String, Future[?], Future[?]]): Unit =
+    awaitHook = hook
 
   /** A writer slot. `revision` is the slot key's revision as last known; None when it must be read again (or the key
     * created). Held by one commit at a time.
@@ -221,9 +230,12 @@ final class GraphTree private (client: AspenClient, root: KVObjectRootManager, t
     * by a competing write is tried again (after a random back-off) if every lock key still reads as recorded, and a
     * writer slot found at another revision than expected (a split moved it, or a `clear` removed it) is read again,
     * or made again, and the commit tried again: up to `maxAttempts` transactions in all, then the commit fails with
-    * `TemporaryBackendException`. A transaction whose outcome cannot be learned fails with
-    * `PermanentBackendException`, as does any other failure. A failed commit writes nothing. An empty batch commits
-    * nothing.
+    * `TemporaryBackendException`, which the caller may retry (JanusGraph does not retry a commit itself). A
+    * transaction whose outcome cannot be learned fails with `PermanentBackendException` ("outcome is unknown"): Aspen
+    * reports `TransactionOutcomeUnknown`, or the wait for the commit's outcome, once the transaction was sent, timed
+    * out or was interrupted (it may still commit). A timeout while the transaction is still being prepared fails with
+    * `TemporaryBackendException`: nothing was sent. Any other failure is a `PermanentBackendException`. A failed
+    * commit writes nothing, unless its outcome is unknown. An empty batch commits nothing.
     */
   @throws[BackendException]
   def commit(batch: CommitBatch, maxAttempts: Int): CommitStats =
@@ -254,15 +266,28 @@ final class GraphTree private (client: AspenClient, root: KVObjectRootManager, t
         root.getTree().flatMap(_.get(k)).map(vs => Option.when(vs.map(_.revision) != rev)(k))
       await(reads).flatten.headOption
 
+    def outcomeUnknown(cause: Throwable) =
+      new PermanentBackendException("The outcome of the commit is unknown: it may or may not be written", cause)
+
+    // Once the transaction is sent, a wait for its outcome that ends early leaves the outcome unknown
+    def awaitCommit(tx: Transaction): Unit =
+      try await(awaitHook.apply("commit", tx.commit()))
+      catch
+        case e: TimeoutException => throw outcomeUnknown(e)
+        case e: InterruptedException =>
+          Thread.currentThread().interrupt()
+          throw outcomeUnknown(e)
+
     def attempt(slot: Slot, n: Int): Int =
       if slot.revision.isEmpty then establish(slot, maxAttempts)
       val tx = client.newTransaction()
       val pin = TKVLInsert(slot.key, counterValue(slot.counter + 1), requiredRevision = slot.revision)
-      val committed = root.getTree().flatMap: tree =>
+      // Committed only once prepared within the timeout: a prepare that times out is never sent
+      val prepared = root.getTree().flatMap: tree =>
         tree.prepareUpdates(pin :: inserts, plainDeletes, deletesAtRevision, requireAtRevision, requireAbsent)(using tx)
-          .flatMap(_ => tx.commit())
       try
-        await(committed)
+        await(awaitHook.apply("prepare", prepared))
+        awaitCommit(tx)
         slot.revision = Some(ObjectRevision(tx.id))
         slot.counter += 1
         n
@@ -279,8 +304,8 @@ final class GraphTree private (client: AspenClient, root: KVObjectRootManager, t
               changedLock() match
                 case Some(k) => throw lockFailure(k, e)
                 case None => again(backOffFirst = true)
-            case _: TransactionOutcomeUnknown =>
-              throw new PermanentBackendException("The outcome of the commit is unknown: it may or may not be written", e)
+            case _: TransactionOutcomeUnknown => throw outcomeUnknown(e)
+            case _: BackendException => throw e // the outcome is unknown (awaitCommit)
             case _ =>
               val key = e match
                 case KeyNotAtRevision(k, _) => Some(k)

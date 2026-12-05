@@ -60,7 +60,10 @@ public class AspenStoreManager extends AbstractStoreManager implements OrderedKe
 
     public static final ConfigOption<String> GRAPH_NAME =
             new ConfigOption<>(ASPEN_NS, "graph-name",
-            "The name of the graph in Aspen: graph instances using the same name share the same data",
+            "The name of the graph in Aspen: graph instances using the same name share the same data. Only one " +
+            "JanusGraph instance per graph name may write: the backend reports distributed(false), so instances " +
+            "sharing a graph name (even in one JVM) can claim the same ID block; ID block claims are only safe " +
+            "with distributed(true), which is untested",
             ConfigOption.Type.LOCAL, String.class, "janusgraph", disallowEmpty(String.class));
 
     public static final ConfigOption<String> CLIENT_PROVIDER =

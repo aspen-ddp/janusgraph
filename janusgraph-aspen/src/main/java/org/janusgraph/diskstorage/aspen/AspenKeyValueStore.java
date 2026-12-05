@@ -40,11 +40,15 @@ import java.util.Optional;
 /**
  * A named store of an Aspen graph. All the stores of a graph share its tree: a store's keys are its name in UTF-8, a
  * {@code 0x00} byte, then the key within the store. Store names contain no {@code 0x00}, so each store's keys are
- * contiguous in the tree and keep their order.
+ * contiguous in the tree and keep their order. Store names starting with {@value #RESERVED_PREFIX} are refused: the
+ * graph's writer slot keys start so.
  */
 public class AspenKeyValueStore implements OrderedKeyValueStore {
 
     private static final Logger log = LoggerFactory.getLogger(AspenKeyValueStore.class);
+
+    /** The prefix of the tree keys of {@code GraphTree}'s writer slots, which no store name may start with */
+    static final String RESERVED_PREFIX = "_aspen_pin";
 
     private final String name;
     private final AspenStoreManager manager;
@@ -52,6 +56,8 @@ public class AspenKeyValueStore implements OrderedKeyValueStore {
 
     AspenKeyValueStore(String name, AspenStoreManager manager) {
         Preconditions.checkArgument(name.indexOf('\0') < 0, "Store name contains a NUL character: %s", name);
+        Preconditions.checkArgument(!name.startsWith(RESERVED_PREFIX),
+            "Store name %s starts with %s, which is reserved for the writer slot keys", name, RESERVED_PREFIX);
         this.name = name;
         this.manager = manager;
         final byte[] nameBytes = name.getBytes(StandardCharsets.UTF_8);

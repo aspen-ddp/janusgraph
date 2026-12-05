@@ -278,6 +278,17 @@ public class AspenBackendBehaviourTest {
         reader.commit();
     }
 
+    /** The writer slot keys of the graph's tree start with "_aspen_pin" 0x00: no store may share their key space */
+    @Test
+    public void storeNamesOfTheWriterSlotPrefixAreRefused() throws BackendException {
+        AspenStoreManager manager = open();
+        IllegalArgumentException e =
+            assertThrows(IllegalArgumentException.class, () -> manager.openDatabase("_aspen_pin"));
+        assertTrue(e.getMessage().contains("reserved"), e::getMessage);
+        assertThrows(IllegalArgumentException.class, () -> manager.openDatabase("_aspen_pins"));
+        manager.openDatabase("aspen_pin"); // not the prefix
+    }
+
     @Test
     public void missingProviderFails() {
         ModifiableConfiguration config = AspenStorageSetup.getAspenConfiguration(graphName);

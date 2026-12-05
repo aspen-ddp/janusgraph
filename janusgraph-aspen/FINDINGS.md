@@ -30,8 +30,8 @@ does not give, what commit sizes cost, and how the JanusGraph and TinkerPop suit
   60 s `operation-timeout`. Planning a 100,000-entry batch into one 64 KiB node took 113 s; it now takes ~1.5 s
   (prefix sums, straight to `planMultiSplit` when the pairs fill more than two nodes, and `fits` asked only of ends
   that would lower a start's node count). Plans are unchanged (Aspen `SplitPlanSuite` compares `runs` with the old
-  every-end version over random sizes and refusals, and counts its `fits` calls; `KeyValueNodePlanSuite` times the
-  100,000-entry batch).
+  every-end version over random sizes and refusals, and counts its `fits` calls, which guards the complexity;
+  `KeyValueNodePlanSuite` plans the 100,000-entry batch and prints its time, without a wall-clock bound).
 - Aspen `janusgraph` ee3c8ea0: the threaded `TestNetwork` declared some of the state its message paths read
   (`readSilencedStores`, `readSilencedObjects`, `dropClientResponse`, ...) below the code that loads its stores. A
   threaded store sends and answers messages as soon as it is loaded, while the constructor is still running, and once
@@ -73,14 +73,21 @@ does not give, what commit sizes cost, and how the JanusGraph and TinkerPop suit
 - Hot keys: 8 threads committing 20 times each through one `GraphTree`, every commit also putting one key all threads
   share (`GraphTreeTest.concurrentCommitsThroughOneInstance`), commit ~3-5 ms each, but colliding commits retry. Retried
   at once, some commits used up 10 attempts (a collision can abort every transaction involved, and the winners go
-  straight on to their next commit). With a random back-off of up to 4 * 2^n ms (capped at 1 s) before attempt n + 1,
-  over 5 runs (800 commits): 647 took 1 attempt, 45 took 2, 35 took 3, 25 took 4, 15 took 5, 11 took 6, 7 took 7, 9 took
-  8, 5 took 9, 1 took 10. There is no fairness: a commit can keep losing to writers that have not waited.
+  straight on to their next commit). With a random back-off of up to 4 * 2^n ms (capped at 1,024 ms) before attempt
+  n + 1, over 5 runs (800 commits): 647 took 1 attempt, 45 took 2, 35 took 3, 25 took 4, 15 took 5, 11 took 6, 7 took
+  7, 9 took 8, 5 took 9, 1 took 10. There is no fairness: a commit can keep losing to writers that have not waited.
 - Hot keys, one key only: 8 threads each committing a put of one shared key 20 times through one `GraphTree`
   (`GraphTreeCommitTest.unlockedCollisionRetries`, `maxAttempts` 100), over 5 runs (800 commits): 662 took 1 attempt,
   45 took 2, 29 took 3, 21 took 4, 11 took 5, 10 took 6, 12 took 7, 8 took 8, 2 took 9. With the production default of
   10 attempts none would have failed in these runs, but the margin is small; a commit that runs out fails with
-  `TemporaryBackendException`, which JanusGraph retries as a whole.
+  `TemporaryBackendException` (`GraphTreeCommitTest.exhaustedAttemptsFailTemporarily`). JanusGraph does not retry
+  it: the Aspen commit runs in `CacheTransaction.commit`, which calls the store transaction's `commit` with no
+  `BackendOperation` retry (that wraps only `mutateMany`, which here just buffers), and `StandardJanusGraph.commit`
+  rethrows. The application must retry the transaction.
+- Locks raced across instances: 8 threads, each on its own `GraphTree` instance of one graph (no shared JVM lock
+  table, as across processes), all lock one key at one revision and put it, released together: exactly one commits
+  and every other fails with `PermanentLockingException`, never two winners
+  (`GraphTreeCommitTest.lockRaceAcrossInstancesHasExactlyOneWinner`).
 - Concurrent opens of one new graph: four racing host registrations can all abort, leaving nothing registered (seen
   once in about ten runs of `concurrentOpensOfNewGraphAgree`). Each open step now retries an abort, with the same
   back-off, while nothing has been made.
@@ -109,15 +116,20 @@ does not give, what commit sizes cost, and how the JanusGraph and TinkerPop suit
   slot's known revision (`AtRevision`, a pin). A slot is held by one in-flight commit at a time, so slot writes never
   collide. A slot is created by a `MustNotExist` put alone, marked `replaySafe` (a replay finds the key and fails).
   Its revision after a commit is `ObjectRevision(tx.id)` (stores give an inserted key the writing transaction's
-  revision, `RequirementsApplyer`); after a failure it is read again.
-- The backend reports `distributed(false)`: running one graph from several JanusGraph processes is a non-goal of this
-  proof. JanusGraph therefore treats the store as local in its ID block claims (`ConsistentKeyIDAuthority`): it skips
-  the `ids.authority.wait-time` sleep after writing a claim and the "claim written too slowly" check, which are what
-  keep two instances from both taking a block (one stamps its claim earlier, but the other writes and reads its own
-  before that claim lands, and both find themselves first), and an instance claims one block at a time.
-  `IDAuthorityTest.testMultiIDAcquisition` returns without claiming on such a store (`AspenIDAuthorityTest`). A
-  multi-process deployment must report `distributed(true)`, which also turns on property prefetching and changes
-  some `JanusGraphTest` paths; that path is untested.
+  revision, `RequirementsApplyer`); after a failure it is read again. A store named `_aspen_pin` or anything starting
+  so would share the slots' key space, so `AspenKeyValueStore` refuses such names.
+- Only ONE JanusGraph instance per Aspen graph name is supported for writing, in one JVM as across processes. The
+  backend reports `distributed(false)`, so JanusGraph treats the store as local in its ID block claims
+  (`ConsistentKeyIDAuthority`): it skips the `ids.authority.wait-time` sleep after writing a claim and the "claim
+  written too slowly" check, which are what keep two instances from both taking a block (one stamps its claim
+  earlier, but the other writes and reads its own before that claim lands, and both find themselves first). That
+  holds for two instances in one JVM as much as for two processes: the JVM-local lock table covers the backend's
+  key locks, not ID claims, so two instances on one graph name can claim the same ID block. ID block claims are only
+  safe with `distributed(true)`, which also turns on property prefetching and changes some `JanusGraphTest` paths;
+  that path is untested. `IDAuthorityTest.testMultiIDAcquisition` returns without claiming on such a store
+  (`AspenIDAuthorityTest`). The tests that open two instances of one graph check lock sharing only
+  (`AspenGraphTest.testGraphInstancesOfOneAspenGraphShareTheLocksOfItsKeys`, `AspenBackendBehaviourTest`,
+  `AspenLockKeyColumnValueStoreTest`), not that their ID blocks are disjoint.
 - Cell TTL is not supported (`cellTTL` false): `insert` ignores `ttl`. Aspen has no expiry of its own.
 
 ## Design adjustments
@@ -137,6 +149,16 @@ does not give, what commit sizes cost, and how the JanusGraph and TinkerPop suit
   lock failure exactly two causes deep, where `ExpectedValueCheckingStore`'s check puts it; a backend's own lock fails
   in `acquireLock`, one cause deep. `JanusGraphTest.executeLockConflictingTransactionJobs` now looks along the cause
   chain (BerkeleyJE, whose lock also fails in `acquireLock`, disables the test for an NPE, #4153, likely the same).
+
+- A commit whose outcome is unknown fails with `PermanentBackendException` ("The outcome of the commit is unknown"),
+  never a retryable failure: Aspen's `TransactionOutcomeUnknown`, and also a timeout (`operation-timeout`) or an
+  interrupt while waiting for the outcome of a transaction already sent, which Aspen may still commit (the interrupt
+  flag is kept). A timeout while the batch is still being prepared is `TemporaryBackendException`: that transaction is
+  never sent. `GraphTree.commit` awaits the prepare and the commit separately for this
+  (`GraphTreeCommitTest.commitTimeoutOnceSentIsAnUnknownOutcome` and the three tests after it). The writer slot is
+  read again after any failure. `AspenTx` releases its locks whatever the outcome, so after an unknown outcome a
+  lock can be taken again before it is known whether the earlier commit wrote; the commit-time revision check still
+  decides.
 
 ## Commit size
 
@@ -171,7 +193,7 @@ another.
   default build: `testIndexUpdateSyncWithMultipleInstances` and `testIndexShouldRegisterWhenWeRemoveAnInstance` time
   out waiting 60 s for the index to be `REGISTERED` (every run; BerkeleyJE fails both too, the first on the same
   assertion). With the default groups (no brittle tests) it runs 250 tests, none failing, 11 skipped, in 1,817 s.
-- The whole module with the default groups (`mvn -pl janusgraph-aspen test`, store-level suites included, the
+- The whole module with the default groups (`mvn -Paspen -pl janusgraph-aspen test`, store-level suites included, the
   concurrent suite not): 437 tests, none failing, 18 skipped, 4,560 s. With `AspenOLAPTest` added (the only stretch
   class a default build runs): 448 tests, none failing, 18 skipped, 4,620 s.
 - `AspenGraphConcurrentTest` skips `testStandardIndexVertexPropertyReads` (`@Disabled`, "Limits hit"); its other
@@ -179,19 +201,30 @@ another.
 
 ## Overrides and disabled tests
 
-Changes to how the stock suites run against this backend (each is in the test class named):
+Changes to how the stock suites run against this backend, complete against `grep -rn "@Disabled"` of the module's
+tests:
 
+- Shared `JanusGraphTest` (in `janusgraph-backend-testutils`, so it affects every backend):
+  `executeLockConflictingTransactionJobs` looks for the lock failure anywhere on the cause chain rather than exactly
+  two causes deep. It still requires a `PermanentLockingException` whose message contains "Expected value mismatch
+  for" (see "Design adjustments").
+- `AspenGraphTest`: the 14 cell-TTL tests are skipped (`cellTTL` false). `testCannotUseCustomStringId` is overridden
+  to expect the `OrderedKeyValueStore` message. `testGraphInstancesOfOneAspenGraphShareTheLocksOfItsKeys` is added.
+- `AspenFixedLengthKCVSTest`, `AspenVariableLengthKCVSTest`: `testConcurrentGetSliceAndMutate` is `@Disabled`. A race
+  in the test: its threads share one transaction, which each one's `checkSlice` rolls back, losing a write another
+  thread has buffered in it on a backend that buffers writes until commit. BerkeleyJE's suites skip it too.
+- `AspenLockKeyColumnValueStoreTest`: `expiredLocalLockIsIgnored`, `expiredRemoteLockIsIgnored` and
+  `repeatLockingDoesNotExtendExpiration` are `@Disabled`: an Aspen backend lock has no expiry, it is held until its
+  transaction commits or rolls back. `testRemoteLockContention` is overridden (managers in one JVM share the lock
+  table, as BerkeleyJE's do), and tests of its own are added.
+- `AspenGraphConcurrentTest`: `testStandardIndexVertexPropertyReads` is `@Disabled` (see "Limits hit": read cost).
 - `AspenIDAuthorityTest`: `testMultiIDAcquisition` returns without claiming, because the backend reports
   `distributed(false)` (see "Behaviour gaps").
-- `AspenGraphTest`: the 14 cell-TTL tests are skipped (`cellTTL` false). `executeLockConflictingTransactionJobs` looks
-  for the lock failure anywhere on the cause chain rather than exactly two causes deep (see "Design adjustments").
-  `testCannotUseCustomStringId` is overridden to expect the `OrderedKeyValueStore` message.
-- `AspenGraphConcurrentTest`: `testStandardIndexVertexPropertyReads` is `@Disabled` (see "Limits hit": read cost).
 - `testIndexUpdateSyncWithMultipleInstances` and `testIndexShouldRegisterWhenWeRemoveAnInstance` fail as they do on
   BerkeleyJE; they are `BRITTLE_TESTS`, which a default build leaves out.
 - The JVM runs each suite class with a 768 MiB heap, which holds the in-process Aspen's data too.
-- The TinkerPop suites (below) exclude `TraversalInterruptionTest` and `TraversalInterruptionComputerTest`, as
-  BerkeleyJE's do; nothing was found out about whether Aspen would pass them.
+- The TinkerPop suites (below) exclude `TraversalInterruptionTest` and `TraversalInterruptionComputerTest`, to mirror
+  BerkeleyJE's exclusions; Aspen's behaviour on them is untested.
 
 ## Stretch suites
 

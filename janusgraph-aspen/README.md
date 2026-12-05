@@ -26,9 +26,12 @@ Design: `docs/superpowers/specs/2026-12-05-aspen-storage-backend-design.md`. Wha
 
 ## Building and testing
 
+The module is in the root POM's `aspen` profile, not its default modules, since a build of it needs the unpublished
+Aspen artifacts above: a build without `-Paspen` leaves it out. Every command below passes `-Paspen`.
+
 ```bash
-mvn -pl janusgraph-aspen -am -DskipTests install   # once, for the upstream modules
-mvn -pl janusgraph-aspen test                      # the required suites, ~76 minutes
+mvn -Paspen -pl janusgraph-aspen -am -DskipTests install        # once, for the upstream modules
+mvn -Paspen -pl janusgraph-aspen test                           # the required suites, ~76 minutes
 ```
 
 Tests run against one in-process Aspen per JVM (`InProcessAspenProvider`, test code only): a `TestNetwork` whose host
@@ -36,20 +39,20 @@ runs its stores on its own threads. Main code does not depend on Aspen's test ja
 
 ### Required suites
 
-`mvn -pl janusgraph-aspen test` runs the store-level suites (`org.janusgraph.diskstorage.aspen.*Test`), the bridge
-tests, and the graph-level suites (`org.janusgraph.graphdb.aspen.*Test`), each class in its own JVM, with the default
-groups: the build leaves out `MEMORY_TESTS`, `PERFORMANCE_TESTS` and `BRITTLE_TESTS`. A single suite:
+`mvn -Paspen -pl janusgraph-aspen test` runs the store-level suites (`org.janusgraph.diskstorage.aspen.*Test`), the
+bridge tests, and the graph-level suites (`org.janusgraph.graphdb.aspen.*Test`), each class in its own JVM, with the
+default groups: the build leaves out `MEMORY_TESTS`, `PERFORMANCE_TESTS` and `BRITTLE_TESTS`. A single suite:
 
 ```bash
-mvn -pl janusgraph-aspen test -Dtest=AspenGraphTest
-mvn -pl janusgraph-aspen test -Dtest='org/janusgraph/graphdb/aspen/*Test'    # note the path form
+mvn -Paspen -pl janusgraph-aspen test -Dtest=AspenGraphTest
+mvn -Paspen -pl janusgraph-aspen test -Dtest='org/janusgraph/graphdb/aspen/*Test'    # note the path form
 ```
 
 `AspenGraphConcurrentTest` is a `PERFORMANCE_TESTS` suite, so a default build skips it. To run it (and the other graph
 suites, brittle tests included) leave only `MEMORY_TESTS` out:
 
 ```bash
-mvn -pl janusgraph-aspen test -Dtest='org/janusgraph/graphdb/aspen/*Test,AspenManagementTest' \
+mvn -Paspen -pl janusgraph-aspen test -Dtest='org/janusgraph/graphdb/aspen/*Test,AspenManagementTest' \
     -Dtest.excluded.groups=MEMORY_TESTS
 ```
 
@@ -59,12 +62,12 @@ These mirror BerkeleyJE's TinkerPop and OLAP suites, are excluded from a default
 name, or by group), and are not required to pass; see FINDINGS.md "Stretch suites" for what they did:
 
 ```bash
-mvn -pl janusgraph-aspen test -Dtest=AspenJanusGraphStructureTest
-mvn -pl janusgraph-aspen test -Dtest=AspenJanusGraphProcessTest
-mvn -pl janusgraph-aspen test -Dtest=AspenMultiQueryJanusGraphProcessTest
-mvn -pl janusgraph-aspen test -Dtest=AspenJanusGraphComputerTest
-mvn -pl janusgraph-aspen test -Dtest=AspenOLAPTest
-mvn -pl janusgraph-aspen test -Dtest=AspenGraphPerformanceMemoryTest -Dtest.excluded.groups=NONE
+mvn -Paspen -pl janusgraph-aspen test -Dtest=AspenJanusGraphStructureTest
+mvn -Paspen -pl janusgraph-aspen test -Dtest=AspenJanusGraphProcessTest
+mvn -Paspen -pl janusgraph-aspen test -Dtest=AspenMultiQueryJanusGraphProcessTest
+mvn -Paspen -pl janusgraph-aspen test -Dtest=AspenJanusGraphComputerTest
+mvn -Paspen -pl janusgraph-aspen test -Dtest=AspenOLAPTest
+mvn -Paspen -pl janusgraph-aspen test -Dtest=AspenGraphPerformanceMemoryTest -Dtest.excluded.groups=NONE
 ```
 
 ## Configuration
@@ -73,11 +76,16 @@ Select the backend with `storage.backend=aspen`. Options live under `storage.asp
 
 | Option | Meaning |
 |---|---|
-| `storage.aspen.graph-name` | Name of the graph; each graph is one Aspen tree, registered under this name |
+| `storage.aspen.graph-name` | Name of the graph: one Aspen tree, registered under it. One writing instance per name (below) |
 | `storage.aspen.client-provider` | Required. Class name of an `AspenClientProvider` which supplies the Aspen client |
 | `storage.aspen.scan-page-size` | Entries read per page by range scans |
 | `storage.aspen.commit-attempts` | Attempts of a commit that collides with another before it fails with a temporary exception |
 | `storage.aspen.operation-timeout` | How long one blocking Aspen operation may take |
+
+**Only ONE JanusGraph instance per Aspen graph name is supported for writing**, even within one JVM. The backend
+reports `distributed(false)`, so JanusGraph's ID authority skips the claim wait that keeps instances from taking the
+same ID block; two instances on one graph name can claim the same block. ID block claims are only safe with
+`distributed(true)`, which is untested (FINDINGS.md "Behaviour gaps").
 
 They are not in the generated `docs/configs/janusgraph-cfg.md`: the janusgraph-doc build that generates it does not
 have this module on its classpath. The tests' provider and setup are `InProcessAspenProvider` and `AspenStorageSetup`.
