@@ -1,7 +1,8 @@
 # Findings: JanusGraph on Aspen
 
 What building this backend taught about Aspen: changes made to it, limits hit, behaviour JanusGraph needs that Aspen
-does not give, and what commit sizes cost.
+does not give, what commit sizes cost, and how the JanusGraph and TinkerPop suites fared. Aspen changes are on its
+`janusgraph` branch (`git log main..janusgraph`); the backend's own are on this repository's `aspen-experimental`.
 
 ## Aspen changes
 
@@ -171,6 +172,50 @@ another.
   out waiting 60 s for the index to be `REGISTERED` (every run; BerkeleyJE fails both too, the first on the same
   assertion). With the default groups (no brittle tests) it runs 250 tests, none failing, 11 skipped, in 1,817 s.
 - The whole module with the default groups (`mvn -pl janusgraph-aspen test`, store-level suites included, the
-  concurrent suite not): 437 tests, none failing, 18 skipped, 4,560 s.
+  concurrent suite not): 437 tests, none failing, 18 skipped, 4,560 s. With `AspenOLAPTest` added (the only stretch
+  class a default build runs): 448 tests, none failing, 18 skipped, 4,620 s.
 - `AspenGraphConcurrentTest` skips `testStandardIndexVertexPropertyReads` (`@Disabled`, "Limits hit"); its other
   repeated tests run 10 times each.
+
+## Overrides and disabled tests
+
+Changes to how the stock suites run against this backend (each is in the test class named):
+
+- `AspenIDAuthorityTest`: `testMultiIDAcquisition` returns without claiming, because the backend reports
+  `distributed(false)` (see "Behaviour gaps").
+- `AspenGraphTest`: the 14 cell-TTL tests are skipped (`cellTTL` false). `executeLockConflictingTransactionJobs` looks
+  for the lock failure anywhere on the cause chain rather than exactly two causes deep (see "Design adjustments").
+  `testCannotUseCustomStringId` is overridden to expect the `OrderedKeyValueStore` message.
+- `AspenGraphConcurrentTest`: `testStandardIndexVertexPropertyReads` is `@Disabled` (see "Limits hit": read cost).
+- `testIndexUpdateSyncWithMultipleInstances` and `testIndexShouldRegisterWhenWeRemoveAnInstance` fail as they do on
+  BerkeleyJE; they are `BRITTLE_TESTS`, which a default build leaves out.
+- The JVM runs each suite class with a 768 MiB heap, which holds the in-process Aspen's data too.
+- The TinkerPop suites (below) exclude `TraversalInterruptionTest` and `TraversalInterruptionComputerTest`, as
+  BerkeleyJE's do; nothing was found out about whether Aspen would pass them.
+
+## Stretch suites
+
+Mirrors of BerkeleyJE's TinkerPop and OLAP classes (`org.janusgraph.blueprints.*`, `org.janusgraph.graphdb.aspen`);
+not required, and a default build leaves them out (the parent POM excludes `*ProcessTest`, `*StructureTest`,
+`*ComputerTest` by name, `MEMORY_TESTS` by group). Each was run once, in process, JDK 21, 768 MiB heap, with a cap of
+two hours that none reached:
+
+| Suite | Run | Failed | Skipped | Time |
+|---|--:|--:|--:|--:|
+| `AspenOLAPTest` | 11 | 0 | 0 | 2.5 min |
+| `AspenJanusGraphStructureTest` | 901 | 0 | 232 | 13 min |
+| `AspenJanusGraphProcessTest` | 920 | 0 | 40 | 10 min |
+| `AspenMultiQueryJanusGraphProcessTest` | 920 | 0 | 40 | 8 min |
+| `AspenJanusGraphComputerTest` | 837 | 0 | 156 | 40 min |
+| `AspenGraphPerformanceMemoryTest` | crashed | | | 18.6 min |
+
+- The skips are the TinkerPop suites' own (features the graph does not declare), not Aspen's.
+- `AspenGraphPerformanceMemoryTest` ran the JVM out of heap and the fork died (`testMemoryLeakage` completed its 10
+  repetitions; the heap ran out before any "Write time" line of `testTransactionalMemory`, which writes 600,000
+  vertices with edges and indexes from 4 threads). Probably the in-process setup: Aspen's stores run in the test
+  JVM, so the data the test writes counts against the 768 MiB that BerkeleyJE keeps on disk. Not diagnosed further;
+  a larger heap would show whether the backend itself retains too much.
+- The Structure suite writes its scratch files under `janusgraph-aspen/file:/home/...`: TinkerPop derives its test data
+  directory from the location of the `janusgraph-core` jar, which here is the one in `~/.m2` (BerkeleyJE, built with
+  `-am`, finds a `target` directory). Delete the directory after a run; it is not ours to configure.
+- No failure is attributable to Aspen.
