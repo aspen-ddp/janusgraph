@@ -140,6 +140,57 @@ public class GraphTreeTest {
         assertFalse(tree.get(bytes("new-5")).isPresent());
     }
 
+    /**
+     * Many threads committing through one instance borrow, create and return writer slots concurrently. Every commit
+     * also puts one key all threads share, so commits collide there and retry: the attempts limit is generous, since
+     * this test is about the slots, not about how many retries a hot key costs (in runs of this test up to 10).
+     */
+    @Test
+    public void concurrentCommitsThroughOneInstance() throws Exception {
+        GraphTree tree = open(freshGraphName());
+        int hotKeyMaxAttempts = 100;
+        int threads = 8;
+        int commits = 20;
+        int keysPerCommit = 3;
+        byte[] shared = bytes("shared");
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        try {
+            List<Callable<Void>> writers = new ArrayList<>();
+            for (int t = 0; t < threads; t++) {
+                int thread = t;
+                writers.add(() -> {
+                    for (int c = 0; c < commits; c++) {
+                        List<Entry> batch = new ArrayList<>();
+                        for (int k = 0; k < keysPerCommit; k++) {
+                            byte[] key = bytes("w-" + thread + "-" + c + "-" + k);
+                            batch.add(new Entry(key, key));
+                        }
+                        batch.add(new Entry(shared, bytes("thread-" + thread)));
+                        tree.commit(puts(batch), hotKeyMaxAttempts);
+                    }
+                    return null;
+                });
+            }
+            for (Future<Void> f : pool.invokeAll(writers)) {
+                f.get(); // no commit failed
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+        for (int t = 0; t < threads; t++) {
+            for (int c = 0; c < commits; c++) {
+                for (int k = 0; k < keysPerCommit; k++) {
+                    byte[] key = bytes("w-" + t + "-" + c + "-" + k);
+                    Optional<ReadResult> r = tree.get(key);
+                    assertTrue(r.isPresent(), "w-" + t + "-" + c + "-" + k + " reads back");
+                    assertArrayEquals(key, r.get().value());
+                }
+            }
+        }
+        String last = new String(tree.get(shared).get().value(), StandardCharsets.UTF_8);
+        assertTrue(last.startsWith("thread-"), "the shared key holds one writer's value: " + last);
+    }
+
     @Test
     public void emptyBatchCommitsNothing() throws BackendException {
         CommitStats stats = open(freshGraphName()).commit(puts(), MAX_ATTEMPTS);

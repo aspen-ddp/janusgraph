@@ -22,7 +22,7 @@ import org.janusgraph.diskstorage.{BackendException, PermanentBackendException, 
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
-import java.util.concurrent.{ConcurrentLinkedQueue, TimeoutException}
+import java.util.concurrent.{ConcurrentLinkedQueue, ThreadLocalRandom, TimeoutException}
 import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.duration.{FiniteDuration, NANOSECONDS}
 import scala.concurrent.{Await, ExecutionContext, Future}
@@ -85,14 +85,45 @@ object GraphTree:
         _ <- tx.commit()
       yield ())
 
-    translated(s"Opening graph $graphName"):
-      val host = registeredHost().getOrElse:
+    // Each step that fails reads again: a lost race finds the winner's work. A collision can abort every transaction
+    // involved, so an abort with nothing made is tried again.
+    def ensureHost(n: Int): KeyValueObjectPointer =
+      registeredHost().getOrElse:
         try registerHost()
-        catch case NonFatal(e) => registeredHost().getOrElse(throw e)
+        catch case NonFatal(e) =>
+          registeredHost().getOrElse:
+            e match
+              case _: TransactionAborted if n < OpenAttempts =>
+                backOff(n)
+                ensureHost(n + 1)
+              case _ => throw e
+
+    def ensureTree(host: KeyValueObjectPointer, n: Int): Unit =
       if !hasRoot(host) then
         try createTree(host)
-        catch case NonFatal(e) => if !hasRoot(host) then throw e
+        catch case NonFatal(e) =>
+          if !hasRoot(host) then
+            e match
+              case _: TransactionAborted if n < OpenAttempts =>
+                backOff(n)
+                ensureTree(host, n + 1)
+              case _ => throw e
+
+    translated(s"Opening graph $graphName"):
+      val host = ensureHost(1)
+      ensureTree(host, 1)
       new GraphTree(client, new KVObjectRootManager(client, TreeKey, host), limit)
+
+  /** Waits before attempt `n + 1` of a commit or open step aborted by a competing write: a random time up to
+    * 4 * 2^n ms, at most 1 s. Writers that collided and retried at once would mostly collide again (in Aspen a
+    * collision can abort every transaction involved), so with many writers on one key they could use up their
+    * attempts.
+    */
+  private def backOff(n: Int): Unit =
+    Thread.sleep(ThreadLocalRandom.current().nextLong(4L << math.min(n, 8)) + 1)
+
+  /** Transactions an open step tries before it gives up */
+  private val OpenAttempts = 10
 
   /** Runs `body`, turning its failures into JanusGraph's: a timeout is temporary, anything else permanent */
   private def translated[T](what: String)(body: => T): T =
@@ -110,7 +141,7 @@ object GraphTree:
   * commit borrows a slot no other in-flight commit holds, so slot writes never collide (requirements are per key).
   */
 final class GraphTree private (client: AspenClient, root: KVObjectRootManager, timeout: FiniteDuration):
-  import GraphTree.{SlotPrefix, translated}
+  import GraphTree.{SlotPrefix, backOff, translated}
 
   private given ExecutionContext = client.clientContext
 
@@ -168,7 +199,7 @@ final class GraphTree private (client: AspenClient, root: KVObjectRootManager, t
         case None => java.util.Optional.empty()
 
   /** Writes the batch's puts in one Aspen transaction, pinned by a writer slot. A transaction aborted by a competing
-    * write, or a slot found at another revision than expected (a split moved it), is tried again from fresh reads,
+    * write (after a random back-off), or a slot found at another revision than expected (a split moved it), is tried again from fresh reads,
     * up to `maxAttempts` transactions in all. An empty batch commits nothing.
     */
   @throws[BackendException]
@@ -191,7 +222,9 @@ final class GraphTree private (client: AspenClient, root: KVObjectRootManager, t
         case NonFatal(e) =>
           slot.revision = None
           e match
-            case _: TransactionAborted if n < maxAttempts => attempt(slot, n + 1)
+            case _: TransactionAborted if n < maxAttempts =>
+              backOff(n)
+              attempt(slot, n + 1)
             case KeyNotAtRevision(k, _) if k == slot.key && n < maxAttempts => attempt(slot, n + 1)
             case _ => throw e
 

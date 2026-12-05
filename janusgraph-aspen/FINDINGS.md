@@ -24,6 +24,15 @@ does not give, and what commit sizes cost.
 - Get cost grows with node size: a get reads its key's whole tier-0 node. With Aspen's default 1 MiB node size, a
   5,000-entry tree is one ~300 KB node and a get took ~22 ms in process (5,000 gets: 112 s); with 64 KiB nodes the tree
   splits and a get took ~4 ms (21 s). `GraphTree` uses 64 KiB nodes.
+- Hot keys: 8 threads committing 20 times each through one `GraphTree`, every commit also putting one key all threads
+  share (`GraphTreeTest.concurrentCommitsThroughOneInstance`), commit ~3-5 ms each, but colliding commits retry. Retried
+  at once, some commits used up 10 attempts (a collision can abort every transaction involved, and the winners go
+  straight on to their next commit). With a random back-off of up to 4 * 2^n ms (capped at 1 s) before attempt n + 1,
+  over 5 runs (800 commits): 647 took 1 attempt, 45 took 2, 35 took 3, 25 took 4, 15 took 5, 11 took 6, 7 took 7, 9 took
+  8, 5 took 9, 1 took 10. There is no fairness: a commit can keep losing to writers that have not waited.
+- Concurrent opens of one new graph: four racing host registrations can all abort, leaving nothing registered (seen
+  once in about ten runs of `concurrentOpensOfNewGraphAgree`). Each open step now retries an abort, with the same
+  back-off, while nothing has been made.
 
 ## Behaviour gaps
 
