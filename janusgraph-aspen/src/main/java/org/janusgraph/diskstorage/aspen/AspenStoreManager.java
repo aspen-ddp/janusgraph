@@ -111,7 +111,9 @@ public class AspenStoreManager extends AbstractStoreManager implements OrderedKe
                     .keyOrdered(true)
                     .supportsInterruption(false)
                     .cellTTL(false)
-                    .optimisticLocking(false)
+                    // JanusGraph locks when it commits, and a lock checks the key's value then: the first of two
+                    // transactions writing a locked key to commit wins, the other fails on its lock
+                    .optimisticLocking(true)
                     .distributed(false)
                     .build();
     }

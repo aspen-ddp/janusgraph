@@ -4444,9 +4444,14 @@ public abstract class JanusGraphTest extends JanusGraphBaseTest {
             janusGraphException = assertThrows(JanusGraphException.class, tx1::commit);
             tx2.commit();
         }
-        Throwable rootCause = janusGraphException.getCause().getCause();
-        assertTrue(rootCause instanceof PermanentLockingException);
-        assertTrue(rootCause.getMessage().contains("Expected value mismatch for"));
+        //As deep in the causes as the locker puts it: ExpectedValueCheckingStore's check wraps it once more than a
+        //storage backend's own lock, which fails in acquireLock
+        boolean mismatch = false;
+        for (Throwable cause = janusGraphException; cause != null && !mismatch; cause = cause.getCause()) {
+            mismatch = cause instanceof PermanentLockingException
+                && String.valueOf(cause.getMessage()).contains("Expected value mismatch for");
+        }
+        assertTrue(mismatch, janusGraphException::toString);
     }
 
     /**

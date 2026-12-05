@@ -21,8 +21,24 @@ does not give, and what commit sizes cost.
   into one 64 KiB node (`KeyColumnValueStoreTest`'s loads; ~2,700 entries a node) took ~70 million cells and ran the
   768 MiB test JVM out of heap. It now keeps one node count per entry; the plan is unchanged
   (`GraphTreeCommitTest.commitOfManySmallEntriesSplitsWithinTheHeap`, Aspen `SplitPlanSuite`).
-- The threaded `TestNetwork` (`StoreThreadPool` host, `clientStatusCache = true`) needed no change: blocking callers
-  make progress without driving it. Its heartbeat must be driven, though: nothing in a `TestNetwork` calls it, and
+- Aspen `janusgraph` 1ccc796f: split planning was quadratic in a node's entries. When a batch overfilled a node,
+  `KeyValueListNode.planSplit` summed both sides' pairs anew for every candidate split point before giving up for
+  `planMultiSplit`, and `SplitPlan.runs` asked `fits` of every end of every start (entries times entries per node).
+  `JanusGraphConcurrentTest`'s setup commits ~50,000 entries in one transaction (1,000 vertices, 25,000 edges); its
+  first commit was still planning after 10 minutes, and `JanusGraphTest`'s commits of ~110,000-119,000 entries hit the
+  60 s `operation-timeout`. Planning a 100,000-entry batch into one 64 KiB node took 113 s; it now takes ~1.5 s
+  (prefix sums, straight to `planMultiSplit` when the pairs fill more than two nodes, and `fits` asked only of ends
+  that would lower a start's node count). Plans are unchanged (Aspen `SplitPlanSuite` compares `runs` with the old
+  every-end version over random sizes and refusals, and counts its `fits` calls; `KeyValueNodePlanSuite` times the
+  100,000-entry batch).
+- Aspen `janusgraph` ee3c8ea0: the threaded `TestNetwork` declared some of the state its message paths read
+  (`readSilencedStores`, `readSilencedObjects`, `dropClientResponse`, ...) below the code that loads its stores. A
+  threaded store sends and answers messages as soon as it is loaded, while the constructor is still running, and once
+  a store's `Read` found `readSilencedObjects` still null (`NullPointerException` on a client thread, the read lost
+  and retried; seen once, starting `JanusGraphConcurrentTest`). That state is now declared before the client and the
+  stores.
+- The threaded `TestNetwork` (`StoreThreadPool` host, `clientStatusCache = true`) otherwise needed no change: blocking
+  callers make progress without driving it. Its heartbeat must be driven, though: nothing in a `TestNetwork` calls it, and
   without it the stores never prune their record of each committed key deletion (`Frontend.keyDeletions`, pruned by
   `expiryHeartbeat` once past the horizon) nor their expired drivers, nor the client its completed transactions'
   drivers. Over a `KeyColumnValueStoreTest` suite that filled the heap (2.3 million live `keyDeletions` entries).
@@ -47,6 +63,12 @@ does not give, and what commit sizes cost.
   25,000 columns one slice each, several times a test: a suite class takes ~22 minutes (`deleteColumnsTest1` 229 s,
   `storeAndRetrieveWithClosing` 190 s, `testConcurrentGetSlice`'s 640,000 slices 483 s), where BerkeleyJE's takes
   about a minute.
+- Read-heavy graph tests: `JanusGraphConcurrentTest.testStandardIndexVertexPropertyReads` has 4 threads query
+  20,000 unique-index entries 1,024 times over through one transaction, 10 times over. Its index cache (half the
+  20,000 `tx-cache-size`, by weight) holds a fraction of them, so nearly every query reads Aspen (every stack
+  sample had all 4 threads in a `GraphTree` read): the first repetition was still running after 41 minutes, where
+  BerkeleyJE reads in microseconds. Not run to the end; `@Disabled` in `AspenGraphConcurrentTest` (the suite is a
+  `PERFORMANCE_TESTS` one, which a default build does not run).
 - Hot keys: 8 threads committing 20 times each through one `GraphTree`, every commit also putting one key all threads
   share (`GraphTreeTest.concurrentCommitsThroughOneInstance`), commit ~3-5 ms each, but colliding commits retry. Retried
   at once, some commits used up 10 attempts (a collision can abort every transaction involved, and the winners go
@@ -105,6 +127,15 @@ does not give, and what commit sizes cost.
   for a buffered delete) before reading the tree, and `getSlice` merges the buffered writes of its range into the
   tree scan in key order, applying the key filter and limit after the merge. Other transactions still see committed
   data only. Not an Aspen matter: writes still reach Aspen only at commit.
+- The backend reports `optimisticLocking(true)`; the design had it false, as BerkeleyJE does. JanusGraph takes its
+  locks when it commits, and an Aspen lock checks its key's value then (and its revision in the commit): of two
+  transactions which write a locked key, the first to commit wins and the other fails on its lock with "Expected value
+  mismatch". That is the optimistic case of `JanusGraphTest.testConsistencyEnforcement`; reporting pessimistic
+  locking made it expect the first committer to fail. Nothing else in JanusGraph reads the feature
+  (`AspenBackendBehaviourTest.firstToCommitWinsAndTheOtherFailsOnItsExpectedValue`). The test also looked for the
+  lock failure exactly two causes deep, where `ExpectedValueCheckingStore`'s check puts it; a backend's own lock fails
+  in `acquireLock`, one cause deep. `JanusGraphTest.executeLockConflictingTransactionJobs` now looks along the cause
+  chain (BerkeleyJE, whose lock also fails in `acquireLock`, disables the test for an NPE, #4153, likely the same).
 
 ## Commit size
 
@@ -119,3 +150,27 @@ seed key and a writer slot (`GraphTreeCommitTest.commitOfTenThousandEntriesIsAto
 
 10,000 entries commit as one transaction (no size limit hit; every key reads back). Time grows faster than the entry
 count: 10x the entries of 1,000 cost about 75x the time.
+
+## Graph suite durations
+
+In process, JDK 21, one surefire JVM per class (768 MiB heap). Each suite ran fully once on the final code
+(`-Dtest='org/janusgraph/graphdb/aspen/*Test,AspenManagementTest' -Dtest.excluded.groups=MEMORY_TESTS`, which also
+runs the `PERFORMANCE_TESTS` concurrent suite and the `BRITTLE_TESTS` a default build leaves out); classes one after
+another.
+
+| Suite | Run | Failed | Skipped | Time |
+|---|--:|--:|--:|--:|
+| `AspenGraphTest` (`JanusGraphTest`) | 255 | 2 | 14 | 1,796 s |
+| `AspenGraphConcurrentTest` | 42 | 0 | 1 | 393 s |
+| `AspenOperationCountingTest` | 13 | 0 | 0 | 122 s |
+| `AspenPartitionGraphTest` | 15 | 0 | 0 | 26 s |
+| `AspenManagementTest` | 3 | 0 | 0 | 1.4 s |
+
+- `AspenGraphTest` skips the 14 cell-TTL tests (`cellTTL` false). Its 2 failures are `BRITTLE_TESTS`, left out of a
+  default build: `testIndexUpdateSyncWithMultipleInstances` and `testIndexShouldRegisterWhenWeRemoveAnInstance` time
+  out waiting 60 s for the index to be `REGISTERED` (every run; BerkeleyJE fails both too, the first on the same
+  assertion). With the default groups (no brittle tests) it runs 250 tests, none failing, 11 skipped, in 1,817 s.
+- The whole module with the default groups (`mvn -pl janusgraph-aspen test`, store-level suites included, the
+  concurrent suite not): 437 tests, none failing, 18 skipped, 4,560 s.
+- `AspenGraphConcurrentTest` skips `testStandardIndexVertexPropertyReads` (`@Disabled`, "Limits hit"); its other
+  repeated tests run 10 times each.

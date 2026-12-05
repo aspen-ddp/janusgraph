@@ -251,6 +251,33 @@ public class AspenBackendBehaviourTest {
         reader.commit();
     }
 
+    /**
+     * Locking is optimistic in JanusGraph's sense: of two transactions which write a key, each locking it as JanusGraph
+     * does when it commits, the first to commit wins and the other fails on its lock, the key no longer having the
+     * value it expected (JanusGraphTest.testConsistencyEnforcement).
+     */
+    @Test
+    public void firstToCommitWinsAndTheOtherFailsOnItsExpectedValue() throws BackendException {
+        AspenStoreManager manager = open();
+        assertTrue(manager.getFeatures().hasOptimisticLocking());
+        AspenKeyValueStore store = manager.openDatabase("s");
+        StoreTransaction tx1 = begin(manager);
+        StoreTransaction tx2 = begin(manager);
+        store.insert(K, ONE, tx1, null);
+        store.insert(K, TWO, tx2, null);
+
+        store.acquireLock(K, null, tx1);
+        tx1.commit();
+        PermanentLockingException failure =
+            assertThrows(PermanentLockingException.class, () -> store.acquireLock(K, null, tx2));
+        assertTrue(failure.getMessage().contains("Expected value mismatch for"), failure::getMessage);
+        tx2.rollback();
+
+        StoreTransaction reader = begin(manager);
+        assertEquals(ONE, store.get(K, reader));
+        reader.commit();
+    }
+
     @Test
     public void missingProviderFails() {
         ModifiableConfiguration config = AspenStorageSetup.getAspenConfiguration(graphName);
