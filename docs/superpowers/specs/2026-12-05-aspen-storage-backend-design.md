@@ -94,23 +94,35 @@ test JVM.
   findings), not worked around. *(My call.)*
 - Commit size: Aspen in principle has no limit on a transaction's size, though very large commits may perform badly.
   A JanusGraph commit is never split across Aspen transactions, since that would break atomicity. If a commit fails
-  because of its size, it fails, and the failure is recorded. The backend logs each commit's entry count, the number of
-  nodes touched and its duration, so the effect of large commits on performance can be seen. *(Decided with the user.)*
+  because of its size, it fails, and the failure is recorded. The backend logs each commit's entry count, lock count, attempts
+  and duration, so the effect of large commits on performance can be seen. *(Decided with the user.)*
 
 ### Locking
 
-- `acquireLock(key, expectedValue, tx)`: read the key now; if its value differs from `expectedValue`, fail at once with
-  `PermanentLockingException`. Otherwise record `(key, revision-as-read or absent)` in the transaction.
-- At commit, each recorded lock becomes a requirement in the same Aspen transaction:
-  - key also written by the transaction → put at that revision (`TKVLInsert(requiredRevision = ...)`) or delete
-    via `deletesAtRevision`; an absent key → `MustNotExist` put;
-  - key not written and present → `prepareRequireRevisions` (requirement-only, no write);
-  - key not written and absent → a requirement-only "key does not exist" check. Aspen has no such primitive today;
-    the builder adds one to Aspen (see Aspen changes).
+Two layers, decided with the user (option 1 of three: the others were JanusGraph's generic `ConsistentKeyLocker`,
+which bypasses Aspen's checks, and lock entries held in Aspen, which need expiry):
+
+- **JVM-local lock table**, like `BerkeleyJELocks`: shared by every store manager in the JVM that opens the same
+  graph (keyed by graph name, reference-counted by open managers). `acquireLock` takes the key's lock for the
+  transaction, or fails at once with `PermanentLockingException` if another transaction holds it; a transaction may
+  re-take its own lock. Locks are released when the transaction commits or rolls back, after the Aspen outcome is
+  known. This is what JanusGraph's lock tests expect of a store with `locking=true` within one JVM.
+- **Aspen commit-time checks** decide everything across processes and are what keeps data correct.
+  `acquireLock(key, expectedValue, tx)` reads the key now; if its value differs from `expectedValue`, it fails at once
+  with `PermanentLockingException`. Otherwise it records `(key, revision-as-read or absent)`. At commit each recorded
+  lock becomes a requirement in the same Aspen transaction and the same batch:
+  - key also put by the transaction: an `AtRevision` put (present) or a `MustNotExist` put (absent);
+  - key also deleted: a delete at the revision (`deletesAtRevision`) if present; if absent, an "absent" check;
+  - key not written: a requirement-only check, "held at revision" or "absent".
+  Requirement-only checks must be able to share a tree node with the batch's writes (Aspen allows one update per
+  object per transaction, and `prepareRequireRevisions` may not touch nodes the transaction otherwise updates), so they
+  are added to `prepareUpdates` itself. This is the Aspen change (see Aspen changes).
 - Any lock requirement failing aborts the commit → `PermanentLockingException`.
-- A transaction that only checks locks and writes nothing has no pin; it is marked `replaySafe` (it writes nothing).
-- Unlike BerkeleyJE's JVM-local lock table, this works across JanusGraph instances sharing one Aspen system, but the
-  in-process tests only exercise one JVM.
+- A commit with no puts writes nothing that a replay could repeat (deletes require the key's revision, checks write
+  nothing), so it is marked `replaySafe`.
+- `testRemoteLockContention` is overridden as BerkeleyJE overrides it (managers in one JVM share the lock table), and
+  the lock-expiry tests (`expiredLocalLockIsIgnored`, `expiredRemoteLockIsIgnored`,
+  `repeatLockingDoesNotExtendExpiration`) are disabled: these locks are held until commit or rollback.
 
 ### Store features
 
@@ -175,9 +187,9 @@ Tests that depend on BerkeleyJE-specific behaviour (TTL, BerkeleyJE config keys)
   into Aspen's design: follow its root and module `CLAUDE.md` guides and its invariants (pin rule, sealed requirement
   hierarchy, threading rules), add tests there, update the relevant module `CLAUDE.md`, and keep AmoebaFS and
   amoeba-disk building as its development rules require. They are not workarounds shaped around this backend.
-- Known change: a requirement-only "key does not exist" check on a KV TKVL (a counterpart to
-  `prepareRequireRevisions` for absent keys), so a lock on an absent key that the transaction does not write can be
-  enforced.
+- Known change: requirement-only key checks inside a KV TKVL batch: `prepareUpdates` gains "require key at
+  revision" and "require key absent" ops that add a `KeyRevision` / `DoesNotExist` requirement to the update of the
+  node holding the key, alongside that node's writes, and stage a requirement-only update for a node with no writes.
 - `FINDINGS.md` in the module records what proving out Aspen taught: each Aspen change and why, any limit hit
   (including oversized commits), tests that need behaviour Aspen does not give, and what the commit-size measurements
   show about large commits.
