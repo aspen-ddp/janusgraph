@@ -16,8 +16,17 @@ does not give, and what commit sizes cost.
   unchecked for keys the batch puts or deletes (a lock recorded as "held at r" now fails the commit on a cleared tree).
   A commit whose writer slot a `clear` removed now fails `KeyNotAtRevision` on the slot's `AtRevision` put and
   re-establishes the slot, where it used to commit the slot put into the new first node unchecked.
+- Aspen `janusgraph` 285d6e6a: `SplitPlan.runs` (the plan of a node split into many, `planMultiSplit`) kept, for every
+  entry, every end its run could have: entries times entries-per-node list cells. A batch of 25,000 small entries
+  into one 64 KiB node (`KeyColumnValueStoreTest`'s loads; ~2,700 entries a node) took ~70 million cells and ran the
+  768 MiB test JVM out of heap. It now keeps one node count per entry; the plan is unchanged
+  (`GraphTreeCommitTest.commitOfManySmallEntriesSplitsWithinTheHeap`, Aspen `SplitPlanSuite`).
 - The threaded `TestNetwork` (`StoreThreadPool` host, `clientStatusCache = true`) needed no change: blocking callers
-  make progress without driving it.
+  make progress without driving it. Its heartbeat must be driven, though: nothing in a `TestNetwork` calls it, and
+  without it the stores never prune their record of each committed key deletion (`Frontend.keyDeletions`, pruned by
+  `expiryHeartbeat` once past the horizon) nor their expired drivers, nor the client its completed transactions'
+  drivers. Over a `KeyColumnValueStoreTest` suite that filled the heap (2.3 million live `keyDeletions` entries).
+  `InProcessAspenProvider` calls it every second from a thread of its own, as a production host's timer does.
 
 ## Limits hit
 
@@ -32,6 +41,12 @@ does not give, and what commit sizes cost.
 - Get cost grows with node size: a get reads its key's whole tier-0 node. With Aspen's default 1 MiB node size, a
   5,000-entry tree is one ~300 KB node and a get took ~22 ms in process (5,000 gets: 112 s); with 64 KiB nodes the tree
   splits and a get took ~4 ms (21 s). `GraphTree` uses 64 KiB nodes.
+- Reads dominate the store-level suites: a `getSlice` of one key's columns reads its 64 KiB tier-0 node, ~4-5 ms
+  in process (single thread, 200 slices in 957 ms; 64 threads, 2,560 slices in 1.8 s), most of it the client decoding
+  the node from each store's reply (`KeyValueObjectReader.restoreObject`). `KeyColumnValueStoreTest` checks its
+  25,000 columns one slice each, several times a test: a suite class takes ~22 minutes (`deleteColumnsTest1` 229 s,
+  `storeAndRetrieveWithClosing` 190 s, `testConcurrentGetSlice`'s 640,000 slices 483 s), where BerkeleyJE's takes
+  about a minute.
 - Hot keys: 8 threads committing 20 times each through one `GraphTree`, every commit also putting one key all threads
   share (`GraphTreeTest.concurrentCommitsThroughOneInstance`), commit ~3-5 ms each, but colliding commits retry. Retried
   at once, some commits used up 10 attempts (a collision can abort every transaction involved, and the winners go

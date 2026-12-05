@@ -302,6 +302,30 @@ public class GraphTreeCommitTest {
         }
     }
 
+    /**
+     * A batch of many small entries splits one node into many. Planning that split once kept, for every entry, every
+     * end its node could have (Aspen {@code SplitPlan.runs}): about 25,000 times 2,700 list cells here, more than the
+     * test heap, as {@code KeyColumnValueStoreTest}'s 25,000-entry loads found.
+     */
+    @Test
+    public void commitOfManySmallEntriesSplitsWithinTheHeap() throws BackendException {
+        final int size = 25_000;
+        GraphTree tree = freshTree();
+        tree.commit(puts(entry("seed", "s")), MAX_ATTEMPTS);
+        List<Entry> entries = new ArrayList<>(size);
+        for (int i = 0; i < size; i++) {
+            entries.add(new Entry(key16(i), ByteBuffer.allocate(4).putInt(i).array()));
+        }
+        CommitStats stats = tree.commit(batch(entries, List.of(), List.of()), MAX_ATTEMPTS);
+        System.out.println("commit of " + size + " entries: " + stats);
+        Iterator<Entry> scanned = tree.scan(key16(0), key16(size), 1000);
+        for (int i = 0; i < size; i++) {
+            assertTrue(scanned.hasNext(), "key " + i + " reads back");
+            assertArrayEquals(key16(i), scanned.next().key());
+        }
+        assertFalse(scanned.hasNext());
+    }
+
     @Test
     public void clearEmptiesTree() throws BackendException {
         GraphTree tree = freshTree();

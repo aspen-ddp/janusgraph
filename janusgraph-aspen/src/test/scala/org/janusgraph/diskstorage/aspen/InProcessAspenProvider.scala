@@ -21,13 +21,19 @@ import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.server.host.StoreThreadPool
 import org.janusgraph.diskstorage.aspen.bridge.AspenClientProvider
 
-import java.util.concurrent.{Executors, ThreadFactory}
+import java.util.concurrent.{Executors, ThreadFactory, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.ExecutionContext
+import scala.util.control.NonFatal
 
 /** One in-process Aspen per JVM: a TestNetwork whose host runs its stores on threads of its own (as
   * ThreadedHostSuite's does), so blocking callers need not drive it. Its client records its own transactions' outcomes,
   * so a read straight after a commit sees it. Never shut down (Aspen is crash-only); its threads end with the JVM.
+  *
+  * A thread of its own calls the network's heartbeat every second, as a production host's timer does: nothing else
+  * calls it in a TestNetwork, and without it the stores never prune what they keep of past transactions (their key
+  * deletions, Frontend.expiryHeartbeat; their expired drivers) nor the client its completed drivers, which filled the
+  * heap of a JVM running the KeyColumnValueStoreTest suites.
   */
 object InProcessAspenProvider:
   private lazy val network: TestNetwork =
@@ -39,9 +45,18 @@ object InProcessAspenProvider:
       t.setDaemon(true)
       t
     val ec = ExecutionContext.fromExecutorService(Executors.newFixedThreadPool(8, factory))
-    new TestNetwork(ec,
+    val net = new TestNetwork(ec,
       threading = _ => new StoreThreadPool(maxThreads = 3),
       hostOptions = TestNetwork.HostOptions(clientStatusCache = true))
+    val heartbeat = Executors.newSingleThreadScheduledExecutor: r =>
+      val t = new Thread(r, "aspen-in-process-heartbeat")
+      t.setDaemon(true)
+      t
+    heartbeat.scheduleWithFixedDelay(() =>
+      try net.heartbeat()
+      catch case NonFatal(e) => scribe.error("In-process Aspen heartbeat failed", e)
+    , 1, 1, TimeUnit.SECONDS)
+    net
 
 class InProcessAspenProvider extends AspenClientProvider:
   def client: AspenClient = InProcessAspenProvider.network.client
