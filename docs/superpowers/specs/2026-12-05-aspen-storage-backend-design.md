@@ -138,7 +138,7 @@ unknown outcome the slot's revision is re-read. Slot keys are never visible to J
 ### Store features
 
 Mirror BerkeleyJE's: `orderedScan`, `keyOrdered`, `transactional`, `locking`, `keyConsistent` true;
-`supportsInterruption`, `optimisticLocking`, `cellTTL` false; `distributed` false for now. *(My call; adjust if a suite
+`supportsInterruption`, `cellTTL` false; `optimisticLocking` true (amended in Task 7: Aspen commits are first-committer-wins, which is what JanusGraphTest expects of an optimistic store); `distributed` false for now. *(My call; adjust if a suite
 requires otherwise.)*
 
 ### Scala facade (`org.janusgraph.diskstorage.aspen.scala` or similar)
