@@ -87,6 +87,14 @@ does not give, and what commit sizes cost.
   collide. A slot is created by a `MustNotExist` put alone, marked `replaySafe` (a replay finds the key and fails).
   Its revision after a commit is `ObjectRevision(tx.id)` (stores give an inserted key the writing transaction's
   revision, `RequirementsApplyer`); after a failure it is read again.
+- The backend reports `distributed(false)`: running one graph from several JanusGraph processes is a non-goal of this
+  proof. JanusGraph therefore treats the store as local in its ID block claims (`ConsistentKeyIDAuthority`): it skips
+  the `ids.authority.wait-time` sleep after writing a claim and the "claim written too slowly" check, which are what
+  keep two instances from both taking a block (one stamps its claim earlier, but the other writes and reads its own
+  before that claim lands, and both find themselves first), and an instance claims one block at a time.
+  `IDAuthorityTest.testMultiIDAcquisition` returns without claiming on such a store (`AspenIDAuthorityTest`). A
+  multi-process deployment must report `distributed(true)`, which also turns on property prefetching and changes
+  some `JanusGraphTest` paths; that path is untested.
 - Cell TTL is not supported (`cellTTL` false): `insert` ignores `ttl`. Aspen has no expiry of its own.
 
 ## Design adjustments

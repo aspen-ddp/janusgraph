@@ -18,6 +18,7 @@ package org.janusgraph.diskstorage.aspen;
 import org.janusgraph.AspenStorageSetup;
 import org.janusgraph.core.JanusGraph;
 import org.janusgraph.core.JanusGraphFactory;
+import org.janusgraph.diskstorage.BackendException;
 import org.janusgraph.diskstorage.IDAuthority;
 import org.janusgraph.diskstorage.IDBlock;
 import org.janusgraph.graphdb.database.StandardJanusGraph;
@@ -30,7 +31,6 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -52,12 +52,13 @@ public class AspenIDBlockClaimsTest {
     private static final int NAMESPACES = 5;
     private static final int ROUNDS = 3;
     private static final Duration TIMEOUT = Duration.ofSeconds(60);
+    private static final String GRAPH = "id-claims-test";
 
     private JanusGraph graph;
     private ExecutorService claimants;
 
     @AfterEach
-    public void tearDown() throws InterruptedException {
+    public void tearDown() throws InterruptedException, BackendException {
         try {
             if (claimants != null) {
                 claimants.shutdownNow();
@@ -66,6 +67,13 @@ public class AspenIDBlockClaimsTest {
         } finally {
             if (graph != null) {
                 graph.close();
+                //One graph for every run, emptied after it: no tree is left behind per run
+                final AspenStoreManager manager = new AspenStoreManager(AspenStorageSetup.getAspenConfiguration(GRAPH));
+                try {
+                    manager.clearStorage();
+                } finally {
+                    manager.close();
+                }
             }
         }
     }
@@ -85,7 +93,7 @@ public class AspenIDBlockClaimsTest {
     @Test
     public void claimsOfDifferentPartitionsAndNamespacesInParallelGetDisjointBlocks() throws Exception {
         graph = JanusGraphFactory.open(
-            AspenStorageSetup.getAspenConfiguration("id-claims-" + UUID.randomUUID()).getConfiguration());
+            AspenStorageSetup.getAspenConfiguration(GRAPH).getConfiguration());
         final IDAuthority authority = ((StandardJanusGraph) graph).getBackend().getIDAuthority();
         claimants = Executors.newFixedThreadPool(CLAIMANTS);
 
