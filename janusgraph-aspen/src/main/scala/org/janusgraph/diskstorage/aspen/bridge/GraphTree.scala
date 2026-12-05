@@ -17,6 +17,7 @@ package org.janusgraph.diskstorage.aspen.bridge
 import io.github.aspen_ddp.aspen.client.{AspenClient, Transaction, TransactionAborted}
 import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, KeyNotAtRevision, SinglePoolNodeAllocator, TKVLInsert}
 import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Key, KeyValueObjectPointer, ObjectRevision, Value}
+import org.janusgraph.core.JanusGraphException
 import org.janusgraph.diskstorage.{BackendException, PermanentBackendException, TemporaryBackendException}
 
 import java.nio.ByteBuffer
@@ -24,6 +25,7 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
 import java.util.concurrent.{ConcurrentLinkedQueue, ThreadLocalRandom, TimeoutException}
 import java.util.concurrent.atomic.AtomicInteger
+import scala.collection.mutable.ArrayBuffer
 import scala.concurrent.duration.{FiniteDuration, NANOSECONDS}
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.jdk.CollectionConverters.*
@@ -236,3 +238,49 @@ final class GraphTree private (client: AspenClient, root: KVObjectRootManager, t
           try attempt(slot, 1)
           finally freeSlots.add(slot)
       new CommitStats(inserts.size, 0, attempts, (System.nanoTime() - started) / 1000000)
+
+  /** The entries with `start <= key < endExclusive`, in ascending unsigned-byte order, read lazily in pages of at most
+    * `pageSize` entries (never fewer than one). Each page is a fresh walk from the page's first key, so the scan
+    * sees the tree as it is when each page is read: entries committed meanwhile may or may not show up, but keys come
+    * strictly ascending without repeats. A page failing to read throws a `JanusGraphException` from `hasNext`/`next`.
+    */
+  @throws[BackendException]
+  def scan(start: Array[Byte], endExclusive: Array[Byte], pageSize: Int): java.util.Iterator[Entry] =
+    val limit = math.max(pageSize, 1)
+    val end = Key(endExclusive)
+
+    def readPage(from: Array[Byte]): ArrayBuffer[Entry] =
+      val page = new ArrayBuffer[Entry](limit)
+      var pastEnd = false
+      translated("Scanning a range"):
+        await(root.getTree().flatMap: tree =>
+          tree.foreachFrom(Key(from),
+            (_, k, vs) =>
+              if ByteArrayKeyOrdering.compare(k, end) >= 0 then pastEnd = true
+              else if page.size < limit then page += new Entry(k.bytes, vs.value.bytes)
+              Future.unit,
+            () => pastEnd || page.size >= limit))
+      page
+
+    new java.util.Iterator[Entry]:
+      private var nextStart: Array[Byte] = start
+      private var page: Iterator[Entry] = Iterator.empty
+      private var lastPageFull = true
+
+      private def fill(): Unit =
+        while !page.hasNext && lastPageFull && ByteArrayKeyOrdering.compare(Key(nextStart), end) < 0 do
+          val entries =
+            try readPage(nextStart)
+            catch case e: BackendException => throw new JanusGraphException(e.getMessage, e)
+          lastPageFull = entries.size >= limit // a short page ran into the end or the tree's last key
+          if entries.nonEmpty then nextStart = entries.last.key :+ 0.toByte
+          page = entries.iterator
+
+      override def hasNext: Boolean =
+        fill()
+        page.hasNext
+
+      override def next(): Entry =
+        fill()
+        if !page.hasNext then throw new NoSuchElementException()
+        page.next()
