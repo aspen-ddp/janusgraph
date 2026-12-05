@@ -8,6 +8,14 @@ does not give, and what commit sizes cost.
 - Aspen `janusgraph` 4f2d749f: `prepareUpdates` takes `requireAtRevision` / `requireAbsent` requirement-only key checks
   that share node updates with the batch's writes; a required-absent key also gets `WithinRange` so a concurrent split
   cannot move its range out from under the check.
+- Aspen `janusgraph` 47716002: batches keep their requirements on an EMPTY tree (no root node). This fixes three
+  gaps recorded here before: a `requireAbsent` with no inserts in the batch staged nothing and was not enforced (it now
+  stages a requirement-only check of the root's host object, `RootManager.prepareRequireEmpty`, which any commit
+  creating the first node aborts); `deletesAtRevision` entries were silently ignored (they now fail
+  `KeyNotAtRevision`, as do `AtRevision` puts, whose requirement was dropped); and so locks across a `clear` were
+  unchecked for keys the batch puts or deletes (a lock recorded as "held at r" now fails the commit on a cleared tree).
+  A commit whose writer slot a `clear` removed now fails `KeyNotAtRevision` on the slot's `AtRevision` put and
+  re-establishes the slot, where it used to commit the slot put into the new first node unchecked.
 - The threaded `TestNetwork` (`StoreThreadPool` host, `clientStatusCache = true`) needed no change: blocking callers
   make progress without driving it.
 
@@ -41,21 +49,19 @@ does not give, and what commit sizes cost.
 
 ## Behaviour gaps
 
-- On an EMPTY tree, `requireAbsent` with no inserts in the batch stages nothing and is not enforced (same limitation
-  as `prepareRequireEmpty`). Not hit by JanusGraph in practice since system properties are written before user
-  transactions take locks.
-- Pre-existing Aspen bug found (not fixed): on an empty tree `deletesAtRevision` entries are silently ignored instead
-  of failing with `KeyNotAtRevision`.
+- Splits and joins give the keys they move new revisions (Aspen `tkvl/CLAUDE.md`): a split allocates the new node
+  with `Insert`s of the moved entries (`KeyValueListNode.split`, `ObjectAllocator.stageKeyValueObjectAllocation`) and a
+  join `Insert`s the absorbed entries into the survivor (`KeyValueListNode.planBatchJoin`), and stores give every
+  applied `Insert` the writing transaction's revision (`RequirementsApplyer`, `KVObjectState`). So a lock on a key
+  that a concurrent split or join moved fails although the key's value never changed: a false lock conflict
+  (`PermanentLockingException` from `GraphTree.commit`, which JanusGraph reports as a lock failure). Not fixed: it
+  would need moves that keep each key's revision, a store-level change.
 - Clearing a graph needs no new tree: `deleteTree` deletes the nodes and leaves the root entry in its host object with
   no root node, which is an empty, usable tree. `GraphTree.clear` is therefore `deleteTree` alone; `createNewTree`
   would be refused (the root key exists) and is not needed. Other `GraphTree` instances of the graph keep working
   (`GraphTreeCommitTest.clearLeavesOtherInstancesWorking`, `clearOfLargeTreeLeavesOtherInstancesWorking`, the latter
   with upper tiers cached by the other instance): their writer slots are gone, so their next commit fails on the slot
   and makes it again. Not atomic: meant for when nothing else writes the graph.
-- Locks across a `clear`: on an EMPTY tree a batch's puts lose their requirements and `deletesAtRevision` entries are
-  ignored (see the pre-existing bug above), so a lock recorded as "held at r" on a key the batch puts or deletes is not
-  checked if the tree was cleared in between; only an unwritten locked key (`requireAtRevision`) still fails. Outside
-  a `clear` the tree is never empty when a commit runs: the commit's writer slot is in it. Not fixed in Aspen.
 - Pin rule: puts of new keys carry only `DoesNotExist`; every commit is pinned by a writer-slot key. A `Checked` put of
   a key the tree does not hold requires only `DoesNotExist`, which is not a pin (a later delete makes it true again, so
   a delayed replay would put the key back). A batch is pinned only by accident of its shape (a put of a held key, a
