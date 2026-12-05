@@ -118,11 +118,22 @@ which bypasses Aspen's checks, and lock entries held in Aspen, which need expiry
   object per transaction, and `prepareRequireRevisions` may not touch nodes the transaction otherwise updates), so they
   are added to `prepareUpdates` itself. This is the Aspen change (see Aspen changes).
 - Any lock requirement failing aborts the commit → `PermanentLockingException`.
-- A commit with no puts writes nothing that a replay could repeat (deletes require the key's revision, checks write
-  nothing), so it is marked `replaySafe`.
+- Every commit is pinned by its writer slot (see Pinning), lock-only commits included.
 - `testRemoteLockContention` is overridden as BerkeleyJE overrides it (managers in one JVM share the lock table), and
   the lock-expiry tests (`expiredLocalLockIsIgnored`, `expiredRemoteLockIsIgnored`,
   `repeatLockingDoesNotExtendExpiration`) are disabled: these locks are held until commit or rollback.
+
+### Pinning (added during implementation)
+
+Aspen requires every transaction to carry a pin. A put of a key the tree does not hold carries only `DoesNotExist`,
+which is not a pin, and marking such a commit `replaySafe` would be false: a replay after a later delete would bring
+the key back. So every commit also rewrites a **writer slot** key: reserved prefix `_aspen_pin` + `0x00` + 16-byte
+manager UUID + 4-byte big-endian slot index, value an 8-byte commit counter, written as an `AtRevision` put at the
+revision the slot had after its last commit. Slots come from a per-`GraphTree` pool, one commit per slot at a time, so
+slot writes never collide (KV requirements are per key). A slot is created lazily by a `MustNotExist` put in its own
+`replaySafe` transaction (a replay fails `DoesNotExist` or recreates an unused slot). After `KeyNotAtRevision` or an
+unknown outcome the slot's revision is re-read. Slot keys are never visible to JanusGraph (no store name starts with
+`_aspen_pin`). No `replaySafe` is used for graph commits.
 
 ### Store features
 
