@@ -14,11 +14,12 @@
 
 package org.janusgraph.diskstorage.aspen.bridge
 
-import io.github.aspen_ddp.aspen.client.{AspenClient, Transaction, TransactionAborted}
-import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, KeyNotAtRevision, SinglePoolNodeAllocator, TKVLInsert}
-import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Key, KeyValueObjectPointer, ObjectRevision, Value}
+import io.github.aspen_ddp.aspen.client.{AspenClient, Transaction, TransactionAborted, TransactionOutcomeUnknown}
+import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, KeyNotAbsent, KeyNotAtRevision, SinglePoolNodeAllocator, TKVLInsert}
+import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Key, KeyAlreadyExists, KeyValueObjectPointer, ObjectRevision, Value}
 import org.janusgraph.core.JanusGraphException
 import org.janusgraph.diskstorage.{BackendException, PermanentBackendException, TemporaryBackendException}
+import org.janusgraph.diskstorage.locking.PermanentLockingException
 
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets.UTF_8
@@ -29,6 +30,7 @@ import scala.collection.mutable.ArrayBuffer
 import scala.concurrent.duration.{FiniteDuration, NANOSECONDS}
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.jdk.CollectionConverters.*
+import scala.jdk.OptionConverters.*
 import scala.util.control.NonFatal
 
 object GraphTree:
@@ -42,6 +44,9 @@ object GraphTree:
 
   /** Writer slot keys: this prefix, a 16-byte GraphTree instance UUID, a 4-byte big-endian slot index */
   private val SlotPrefix: Array[Byte] = "_aspen_pin".getBytes(UTF_8) :+ 0.toByte
+
+  /** The least key above every writer slot key */
+  private val SlotPrefixEnd: Array[Byte] = "_aspen_pin".getBytes(UTF_8) :+ 1.toByte
 
   /** The registry id of the host object of graph `graphName`'s tree */
   def registrationId(graphName: String): UUID =
@@ -127,12 +132,17 @@ object GraphTree:
   /** Transactions an open step tries before it gives up */
   private val OpenAttempts = 10
 
-  /** Runs `body`, turning its failures into JanusGraph's: a timeout is temporary, anything else permanent */
+  /** Runs `body`, turning its failures into JanusGraph's: a timeout is temporary, anything else permanent. An
+    * interrupt keeps the thread's interrupt flag set.
+    */
   private def translated[T](what: String)(body: => T): T =
     try body
     catch
       case e: BackendException => throw e
       case e: TimeoutException => throw new TemporaryBackendException(s"$what timed out", e)
+      case e: InterruptedException =>
+        Thread.currentThread().interrupt()
+        throw new PermanentBackendException(s"$what was interrupted", e)
       case NonFatal(e) => throw new PermanentBackendException(s"$what failed: $e", e)
 
 /** One graph's tree: a KeyValue-object TKVL ordered as unsigned byte arrays. Blocking; safe to share between threads.
@@ -143,7 +153,7 @@ object GraphTree:
   * commit borrows a slot no other in-flight commit holds, so slot writes never collide (requirements are per key).
   */
 final class GraphTree private (client: AspenClient, root: KVObjectRootManager, timeout: FiniteDuration):
-  import GraphTree.{SlotPrefix, backOff, translated}
+  import GraphTree.{SlotPrefix, SlotPrefixEnd, backOff, translated}
 
   private given ExecutionContext = client.clientContext
 
@@ -200,44 +210,125 @@ final class GraphTree private (client: AspenClient, root: KVObjectRootManager, t
         case Some(vs) => java.util.Optional.of(new ReadResult(vs.value.bytes, vs.revision.lastUpdateTxUUID))
         case None => java.util.Optional.empty()
 
-  /** Writes the batch's puts in one Aspen transaction, pinned by a writer slot. A transaction aborted by a competing
-    * write (after a random back-off), or a slot found at another revision than expected (a split moved it), is tried again from fresh reads,
-    * up to `maxAttempts` transactions in all. An empty batch commits nothing.
+  /** Writes the batch's puts and deletes in one Aspen transaction, pinned by a writer slot, requiring every lock's
+    * key to be as the lock recorded it. A lock joins the batch's op on its key (design doc "Locking"): a put of a key
+    * locked as held is made at the recorded revision, of one locked as absent only while it is absent; a delete of a
+    * key locked as held is made at the recorded revision, and the delete of one locked as absent is dropped for a
+    * requirement that it is still absent; a locked key the batch does not write is required at its revision, or
+    * absent.
+    *
+    * A lock found not as recorded fails the commit with `PermanentLockingException`. A transaction aborted at commit
+    * by a competing write is tried again (after a random back-off) if every lock key still reads as recorded, and a
+    * writer slot found at another revision than expected (a split moved it, or a `clear` removed it) is read again,
+    * or made again, and the commit tried again: up to `maxAttempts` transactions in all, then the commit fails with
+    * `TemporaryBackendException`. A transaction whose outcome cannot be learned fails with
+    * `PermanentBackendException`, as does any other failure. A failed commit writes nothing. An empty batch commits
+    * nothing.
     */
   @throws[BackendException]
   def commit(batch: CommitBatch, maxAttempts: Int): CommitStats =
     val started = System.nanoTime()
-    val inserts = batch.puts.asScala.toList.map(e => TKVLInsert(Key(e.key), Value(e.value)))
+    val puts = batch.puts.asScala.toList.map(e => Key(e.key) -> Value(e.value))
+    val deletes = batch.deletes.asScala.toList.map(Key(_))
+    val locks = batch.locks.asScala.toList.map(l => Key(l.key) -> l.revision.toScala.map(new ObjectRevision(_)))
+    val locked = locks.toMap
+    val putKeys = puts.map(_._1).toSet
+    val deleteKeys = deletes.toSet
+
+    val inserts = puts.map: (k, v) =>
+      locked.get(k) match
+        case None => TKVLInsert(k, v)
+        case Some(Some(rev)) => TKVLInsert(k, v, requiredRevision = Some(rev))
+        case Some(None) => TKVLInsert(k, v, requireDoesNotExist = true)
+    val plainDeletes = deletes.filterNot(locked.contains)
+    val deletesAtRevision = deletes.flatMap(k => locked.get(k).flatten.map(k -> _))
+    val requireAtRevision = locks.collect { case (k, Some(rev)) if !putKeys(k) && !deleteKeys(k) => k -> rev }
+    val requireAbsent = locks.collect { case (k, None) if !putKeys(k) => k }
+
+    def lockFailure(key: Key, cause: Throwable) =
+      new PermanentLockingException(s"Locked key $key is no longer as the lock read it", cause)
+
+    // The first lock key that no longer reads as recorded
+    def changedLock(): Option[Key] =
+      val reads = Future.traverse(locks): (k, rev) =>
+        root.getTree().flatMap(_.get(k)).map(vs => Option.when(vs.map(_.revision) != rev)(k))
+      await(reads).flatten.headOption
 
     def attempt(slot: Slot, n: Int): Int =
       if slot.revision.isEmpty then establish(slot, maxAttempts)
       val tx = client.newTransaction()
       val pin = TKVLInsert(slot.key, counterValue(slot.counter + 1), requiredRevision = slot.revision)
       val committed = root.getTree().flatMap: tree =>
-        tree.prepareUpdates(pin :: inserts, Nil)(using tx).flatMap(_ => tx.commit())
+        tree.prepareUpdates(pin :: inserts, plainDeletes, deletesAtRevision, requireAtRevision, requireAbsent)(using tx)
+          .flatMap(_ => tx.commit())
       try
         await(committed)
         slot.revision = Some(ObjectRevision(tx.id))
         slot.counter += 1
         n
       catch
-        case NonFatal(e) =>
+        case e: Throwable =>
           slot.revision = None
+          def again(backOffFirst: Boolean): Int =
+            if n >= maxAttempts then
+              throw new TemporaryBackendException(s"Commit not done after $n attempts, the last failing with $e", e)
+            if backOffFirst then backOff(n)
+            attempt(slot, n + 1)
           e match
-            case _: TransactionAborted if n < maxAttempts =>
-              backOff(n)
-              attempt(slot, n + 1)
-            case KeyNotAtRevision(k, _) if k == slot.key && n < maxAttempts => attempt(slot, n + 1)
-            case _ => throw e
+            case _: TransactionAborted =>
+              changedLock() match
+                case Some(k) => throw lockFailure(k, e)
+                case None => again(backOffFirst = true)
+            case _: TransactionOutcomeUnknown =>
+              throw new PermanentBackendException("The outcome of the commit is unknown: it may or may not be written", e)
+            case _ =>
+              val key = e match
+                case KeyNotAtRevision(k, _) => Some(k)
+                case KeyNotAbsent(k) => Some(k)
+                case ke: KeyAlreadyExists => Some(ke.key)
+                case _ => None
+              key match
+                case Some(k) if k == slot.key => again(backOffFirst = false)
+                case Some(k) if locked.contains(k) => throw lockFailure(k, e)
+                case _ => throw e
 
-    translated(s"Committing ${inserts.size} entries"):
+    val entries = puts.size + deletes.size
+    translated(s"Committing $entries entries and ${locks.size} locks"):
       val attempts =
-        if inserts.isEmpty then 0
+        if entries == 0 && locks.isEmpty then 0
         else
           val slot = borrowSlot()
           try attempt(slot, 1)
           finally freeSlots.add(slot)
-      new CommitStats(inserts.size, 0, attempts, (System.nanoTime() - started) / 1000000)
+      new CommitStats(entries, locks.size, attempts, (System.nanoTime() - started) / 1000000)
+
+  /** Removes every entry of the tree, writer slots included, leaving it empty and usable. Meant for when nothing else
+    * writes the graph: it deletes node by node, not atomically. Other `GraphTree` instances of the graph go on
+    * working: a commit finding its writer slot gone makes it again.
+    */
+  @throws[BackendException]
+  def clear(): Unit =
+    translated("Clearing the graph"):
+      await(root.getTree().flatMap(_.deleteTree(None)))
+
+  /** True if the tree holds no graph data. Writer slots, under their own prefix, are not graph data. */
+  @throws[BackendException]
+  def isEmpty: Boolean =
+    def firstKeyFrom(from: Key): Option[Key] =
+      var first: Option[Key] = None
+      await(root.getTree().flatMap: tree =>
+        tree.foreachFrom(from,
+          (_, k, _) =>
+            if first.isEmpty then first = Some(k)
+            Future.unit,
+          () => first.isDefined))
+      first
+
+    translated("Checking whether the graph is empty"):
+      firstKeyFrom(Key.AbsoluteMinimum) match
+        case None => true
+        case Some(k) if !k.bytes.startsWith(SlotPrefix) => false
+        case Some(_) => firstKeyFrom(Key(SlotPrefixEnd)).isEmpty
 
   /** The entries with `start <= key < endExclusive`, in ascending unsigned-byte order, read lazily in pages of at most
     * `pageSize` entries (never fewer than one). Each page is a fresh walk from the page's first key, so the scan

@@ -33,6 +33,9 @@ final class CommitBatch(val puts: java.util.List[Entry],
                         val deletes: java.util.List[Array[Byte]],
                         val locks: java.util.List[LockCheck])
 
-/** What a commit did: entries written, locks checked, transactions tried, and how long it took */
+/** What a commit did: entries written (puts and deletes), locks checked, graph-commit transactions tried, and how long
+  * it took. `attempts` does not count the transactions that create a writer slot when a commit first borrows it, or
+  * finds it gone after a `clear`.
+  */
 final class CommitStats(val entries: Int, val locks: Int, val attempts: Int, val millis: Long):
   override def toString: String = s"entries=$entries locks=$locks attempts=$attempts millis=$millis"

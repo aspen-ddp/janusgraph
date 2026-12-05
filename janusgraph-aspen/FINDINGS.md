@@ -30,6 +30,11 @@ does not give, and what commit sizes cost.
   straight on to their next commit). With a random back-off of up to 4 * 2^n ms (capped at 1 s) before attempt n + 1,
   over 5 runs (800 commits): 647 took 1 attempt, 45 took 2, 35 took 3, 25 took 4, 15 took 5, 11 took 6, 7 took 7, 9 took
   8, 5 took 9, 1 took 10. There is no fairness: a commit can keep losing to writers that have not waited.
+- Hot keys, one key only: 8 threads each committing a put of one shared key 20 times through one `GraphTree`
+  (`GraphTreeCommitTest.unlockedCollisionRetries`, `maxAttempts` 100), over 5 runs (800 commits): 662 took 1 attempt,
+  45 took 2, 29 took 3, 21 took 4, 11 took 5, 10 took 6, 12 took 7, 8 took 8, 2 took 9. With the production default of
+  10 attempts none would have failed in these runs, but the margin is small; a commit that runs out fails with
+  `TemporaryBackendException`, which JanusGraph retries as a whole.
 - Concurrent opens of one new graph: four racing host registrations can all abort, leaving nothing registered (seen
   once in about ten runs of `concurrentOpensOfNewGraphAgree`). Each open step now retries an abort, with the same
   back-off, while nothing has been made.
@@ -41,6 +46,16 @@ does not give, and what commit sizes cost.
   transactions take locks.
 - Pre-existing Aspen bug found (not fixed): on an empty tree `deletesAtRevision` entries are silently ignored instead
   of failing with `KeyNotAtRevision`.
+- Clearing a graph needs no new tree: `deleteTree` deletes the nodes and leaves the root entry in its host object with
+  no root node, which is an empty, usable tree. `GraphTree.clear` is therefore `deleteTree` alone; `createNewTree`
+  would be refused (the root key exists) and is not needed. Other `GraphTree` instances of the graph keep working
+  (`GraphTreeCommitTest.clearLeavesOtherInstancesWorking`, `clearOfLargeTreeLeavesOtherInstancesWorking`, the latter
+  with upper tiers cached by the other instance): their writer slots are gone, so their next commit fails on the slot
+  and makes it again. Not atomic: meant for when nothing else writes the graph.
+- Locks across a `clear`: on an EMPTY tree a batch's puts lose their requirements and `deletesAtRevision` entries are
+  ignored (see the pre-existing bug above), so a lock recorded as "held at r" on a key the batch puts or deletes is not
+  checked if the tree was cleared in between; only an unwritten locked key (`requireAtRevision`) still fails. Outside
+  a `clear` the tree is never empty when a commit runs: the commit's writer slot is in it. Not fixed in Aspen.
 - Pin rule: puts of new keys carry only `DoesNotExist`; every commit is pinned by a writer-slot key. A `Checked` put of
   a key the tree does not hold requires only `DoesNotExist`, which is not a pin (a later delete makes it true again, so
   a delayed replay would put the key back). A batch is pinned only by accident of its shape (a put of a held key, a
@@ -53,3 +68,15 @@ does not give, and what commit sizes cost.
   revision, `RequirementsApplyer`); after a failure it is read again.
 
 ## Commit size
+
+All in process (`InProcessAspenProvider`), one batch of new 16-byte keys with 4-byte values into a tree holding only a
+seed key and a writer slot (`GraphTreeCommitTest.commitOfTenThousandEntriesIsAtomic`), ranges over 7 runs:
+
+| Entries | Attempts | Time |
+|--------:|---------:|-----:|
+| 100 | 1 | 3-4 ms |
+| 1,000 | 1 | 32-37 ms |
+| 10,000 | 1 | 2.5-2.9 s |
+
+10,000 entries commit as one transaction (no size limit hit; every key reads back). Time grows faster than the entry
+count: 10x the entries of 1,000 cost about 75x the time.
