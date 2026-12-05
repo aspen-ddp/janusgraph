@@ -390,8 +390,8 @@ of the same purpose):**
   `AspenPartitionGraphTest.java`
 - Create: `janusgraph-aspen/src/test/java/org/janusgraph/graphdb/database/management/AspenManagementTest.java`
   (mirrors `BerkeleyManagementTest`)
-- Create: `janusgraph-aspen/src/test/java/org/janusgraph/graphdb/AspenTransactionTest.java` (mirrors
-  `BerkeleyTransactionTest`)
+- Not ported: `BerkeleyTransactionTest` (BerkeleyJE-specific cursor behaviour, not a shared suite); transaction
+  behaviour is covered by `JanusGraphTest` and Task 5's `AspenBackendBehaviourTest`.
 
 **Interfaces:**
 - Consumes: `AspenStorageSetup.getAspenGraphConfiguration()`.
@@ -399,7 +399,7 @@ of the same purpose):**
 - [ ] **Step 1: Write the classes** after their BerkeleyJE counterparts. Port BerkeleyJE overrides only where the
   reason also holds for Aspen; skip TTL tests (`cellTTL` false makes JanusGraph skip most) and BerkeleyJE-config tests.
 
-- [ ] **Step 2: Run** `mvn -pl janusgraph-aspen test -Dtest='org.janusgraph.graphdb.aspen.*,AspenManagementTest,AspenTransactionTest'`
+- [ ] **Step 2: Run** `mvn -pl janusgraph-aspen test -Dtest='org.janusgraph.graphdb.aspen.*,AspenManagementTest'`
   — expected: PASS, with failures handled as in Task 6 Step 2.
 
 - [ ] **Step 3: Commit** — `git commit -am "Aspen: graph-level backend suites"` (after `git add` of new files).
