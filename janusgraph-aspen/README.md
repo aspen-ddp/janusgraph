@@ -19,11 +19,11 @@ Design: `docs/superpowers/specs/2026-12-05-aspen-storage-backend-design.md`. Wha
 
 - **Aspen in the local Maven repository.** The module depends on `io.github.aspen-ddp:aspen_3:0.6-SNAPSHOT` and, for
   tests, its `tests` classifier (which holds `TestNetwork`). Neither is published anywhere; build them from an Aspen
-  checkout beside this one, on its `janusgraph` branch:
+  checkout beside this one, on its `main` branch:
 
   ```bash
   cd ../aspen
-  git checkout janusgraph
+  git checkout main
   sbt publishLocal publishM2
   ```
 

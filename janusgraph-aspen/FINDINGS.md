@@ -1,8 +1,8 @@
 # Findings: JanusGraph on Aspen
 
 What building this backend taught about Aspen: changes made to it, limits hit, behaviour JanusGraph needs that Aspen
-does not give, what commit sizes cost, and how the JanusGraph and TinkerPop suites fared. Aspen changes are on its
-`janusgraph` branch (`git log main..janusgraph`); the backend's own are on this repository's `aspen-experimental`.
+does not give, what commit sizes cost, and how the JanusGraph and TinkerPop suites fared. Aspen changes were made on
+its `janusgraph` branch, since merged into `main`; the backend's own are on this repository's `aspen-experimental`.
 
 ## Aspen changes
 
