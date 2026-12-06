@@ -3,6 +3,12 @@
 A JanusGraph storage backend on [Aspen](https://github.com/aspen-ddp/aspen), a Scala 3 distributed object store.
 Each graph is one Aspen KeyValue-object tree (TKVL); a small blocking Scala facade
 (`org.janusgraph.diskstorage.aspen.bridge`) sits between the Java backend and Aspen's Futures.
+
+**Note**: This is purely a throw-away, proof-of-concept implementation that demonstrates that Aspen *can*
+be used as a valid graph database backend. This implementation uses the simplest possible implementation 
+approach though and has rather awful performance. A good backend implementation built on top of Aspen is 
+certainly possible but this isn't it.
+
 Design: `docs/superpowers/specs/2026-12-05-aspen-storage-backend-design.md`. What proving it out taught about Aspen:
 [FINDINGS.md](FINDINGS.md).
 
