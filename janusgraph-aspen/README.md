@@ -6,8 +6,11 @@ Each graph is one Aspen KeyValue-object tree (TKVL); a small blocking Scala faca
 
 **Note**: This is purely a throw-away, proof-of-concept implementation that demonstrates that Aspen *can*
 be used as a valid graph database backend. This implementation uses the simplest possible implementation 
-approach though and has rather awful performance. A good backend implementation built on top of Aspen is 
-certainly possible but this isn't it.
+approach though and has rather awful performance. In fact, it's probably the worst-possible 
+implementation, given Aspen's architecture. On the plus side, it did highlight several key points for 
+optimization which, after addressing, increased the performance of KeyValue objects by 3x. That's 
+a win for Aspen but still a drop in the bucket compared to what a real design, optimized to Janusgraph's 
+implementation could achieve. Treat this as a throw-away curiosity, not something serious.
 
 Design: `docs/superpowers/specs/2026-12-05-aspen-storage-backend-design.md`. What proving it out taught about Aspen:
 [FINDINGS.md](FINDINGS.md).

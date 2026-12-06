@@ -65,9 +65,27 @@ does not give, what commit sizes cost, and how the JanusGraph and TinkerPop suit
 - Reads dominate the store-level suites: a `getSlice` of one key's columns reads its 64 KiB tier-0 node, ~4-5 ms
   in process (single thread, 200 slices in 957 ms; 64 threads, 2,560 slices in 1.8 s), most of it the client decoding
   the node from each store's reply (`KeyValueObjectReader.restoreObject`). `KeyColumnValueStoreTest` checks its
-  25,000 columns one slice each, several times a test: a suite class takes ~22 minutes (`deleteColumnsTest1` 229 s,
+  25,000 columns one slice each, several times a test: a suite class took ~22 minutes (`deleteColumnsTest1` 229 s,
   `storeAndRetrieveWithClosing` 190 s, `testConcurrentGetSlice`'s 640,000 slices 483 s), where BerkeleyJE's takes
-  about a minute.
+  23 s.
+- After Aspen's KeyValue read-path work (Aspen `main` 2903f524..3db3436a: one-pass reply merge and decode, a
+  Replication fast path, TKVL gets reading their leaf with `readKeys`, store-side key lookups, positional RS/RARS
+  restore) the same suites take about 7 minutes, ~3x faster. Rerun 2026-12-05 on Aspen `main` e4092fa4, one run each,
+  in process, JDK 21, 768 MiB heap, with BerkeleyJE's suites run on the same machine for comparison:
+
+  | Suite class | Before | After | BerkeleyJE |
+  |---|--:|--:|--:|
+  | `AspenFixedLengthKCVSTest` (30 run, 2 skipped, none failing) | ~22 min | 428 s | 23 s |
+  | `AspenVariableLengthKCVSTest` (31 run, 2 skipped, none failing) | ~22 min | 424 s | 23 s |
+
+  | Test (fixed / variable length) | Before | After | BerkeleyJE |
+  |---|--:|--:|--:|
+  | `testConcurrentGetSlice` | 483 s | 111 s / 107 s | 0.2 s |
+  | `deleteColumnsTest1` | 229 s | 91 s / 84 s | 0.4 s |
+  | `storeAndRetrieveWithClosing` | 190 s | 85 s / 95 s | 0.6 s |
+
+  Still ~18x BerkeleyJE's time: every slice is still a read of a 64 KiB node that the client decodes. The per-slice
+  times above and the module-wide and graph-suite times below were measured before this work and were not rerun.
 - Read-heavy graph tests: `JanusGraphConcurrentTest.testStandardIndexVertexPropertyReads` has 4 threads query
   20,000 unique-index entries 1,024 times over through one transaction, 10 times over. Its index cache (half the
   20,000 `tx-cache-size`, by weight) holds a fraction of them, so nearly every query reads Aspen (every stack
