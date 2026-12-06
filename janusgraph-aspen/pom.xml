@@ -12,7 +12,7 @@
     <properties>
         <top.level.basedir>${basedir}/..</top.level.basedir>
         <scala.version>3.7.3</scala.version>
-        <aspen.version>0.1-SNAPSHOT</aspen.version>
+        <aspen.version>0.6-SNAPSHOT</aspen.version>
         <!-- Aspen's QUIC plugin needs Netty 4.2 (the parent pins 4.1). Its tcnative is the parent's 2.0.84.Final -->
         <netty4.version>4.2.19.Final</netty4.version>
     </properties>

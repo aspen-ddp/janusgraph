@@ -1650,7 +1650,7 @@
 
     <profiles>
         <profile>
-            <!-- The Aspen storage backend needs io.github.aspen-ddp:aspen_3:0.1-SNAPSHOT in the local Maven repository,
+            <!-- The Aspen storage backend needs io.github.aspen-ddp:aspen_3:0.6-SNAPSHOT in the local Maven repository,
                  which is published nowhere (see janusgraph-aspen/README.md), so it is built only on request: -Paspen -->
             <id>aspen</id>
             <modules>
