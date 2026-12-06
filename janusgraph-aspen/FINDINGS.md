@@ -17,6 +17,10 @@ does not give, what commit sizes cost, and how the JanusGraph and TinkerPop suit
   unchecked for keys the batch puts or deletes (a lock recorded as "held at r" now fails the commit on a cleared tree).
   A commit whose writer slot a `clear` removed now fails `KeyNotAtRevision` on the slot's `AtRevision` put and
   re-establishes the slot, where it used to commit the slot put into the new first node unchecked.
+- Aspen `main` a2ce314c..a927f169 (merged into `janusgraph` when it next rebases): splits, joins and `splitTree` keep the
+  revisions of the keys they move (`Insert` carries the revision; stores check it against the source's lock in the same
+  transaction), so a lock on a key a concurrent split or join moved no longer fails. This removes the false
+  `PermanentLockingException` recorded here as a behaviour gap.
 - Aspen `janusgraph` 285d6e6a: `SplitPlan.runs` (the plan of a node split into many, `planMultiSplit`) kept, for every
   entry, every end its run could have: entries times entries-per-node list cells. A batch of 25,000 small entries
   into one 64 KiB node (`KeyColumnValueStoreTest`'s loads; ~2,700 entries a node) took ~70 million cells and ran the
@@ -94,13 +98,6 @@ does not give, what commit sizes cost, and how the JanusGraph and TinkerPop suit
 
 ## Behaviour gaps
 
-- Splits and joins give the keys they move new revisions (Aspen `tkvl/CLAUDE.md`): a split allocates the new node
-  with `Insert`s of the moved entries (`KeyValueListNode.split`, `ObjectAllocator.stageKeyValueObjectAllocation`) and a
-  join `Insert`s the absorbed entries into the survivor (`KeyValueListNode.planBatchJoin`), and stores give every
-  applied `Insert` the writing transaction's revision (`RequirementsApplyer`, `KVObjectState`). So a lock on a key
-  that a concurrent split or join moved fails although the key's value never changed: a false lock conflict
-  (`PermanentLockingException` from `GraphTree.commit`, which JanusGraph reports as a lock failure). Not fixed: it
-  would need moves that keep each key's revision, a store-level change.
 - Clearing a graph needs no new tree: `deleteTree` deletes the nodes and leaves the root entry in its host object with
   no root node, which is an empty, usable tree. `GraphTree.clear` is therefore `deleteTree` alone; `createNewTree`
   would be refused (the root key exists) and is not needed. Other `GraphTree` instances of the graph keep working
